@@ -18,6 +18,8 @@ cargo run -- minify <files>           # Minify files
 cargo run -- minify --stats <files>   # Minify with before/after byte stats
 cargo run -- minify --lang py         # Pipe mode with explicit language
 cargo run -- context --query "..." --budget N <files/dirs>  # Extract relevant context
+cargo run --bin preprompt -- bench              # Run benchmarks on fixture files
+cargo run --bin preprompt -- bench --dir path/  # Benchmark custom directory
 ```
 
 Always run `cargo fmt` to fix formatting and `cargo clippy --all-targets --all-features --workspace -- -D clippy::all` to check for issues before committing.
