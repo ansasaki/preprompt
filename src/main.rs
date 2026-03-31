@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 
@@ -34,6 +35,21 @@ enum Commands {
         lang: Option<String>,
     },
 
+    /// Run benchmarks on fixture files showing reduction % and timing
+    Bench {
+        /// Directory containing fixture files (default: tests/fixtures)
+        #[arg(long, default_value = "tests/fixtures")]
+        dir: PathBuf,
+
+        /// Query string to use for context extraction benchmarks
+        #[arg(long, default_value = "authentication cache request user")]
+        query: String,
+
+        /// Byte budget for context extraction benchmarks
+        #[arg(long, default_value = "4000")]
+        budget: usize,
+    },
+
     /// Extract relevant code context within a byte budget
     Context {
         /// Source files or directories to extract context from
@@ -62,6 +78,7 @@ fn main() {
 
     let result = match cli.command {
         Commands::Minify { files, stats, lang } => run_minify(&files, stats, lang.as_deref()),
+        Commands::Bench { dir, query, budget } => run_bench(&dir, &query, budget),
         Commands::Context {
             files,
             query,
@@ -251,6 +268,126 @@ fn collect_dir(
     }
 
     Ok(())
+}
+
+fn run_bench(dir: &Path, query: &str, budget_bytes: usize) -> Result<(), String> {
+    let dir_path = dir.to_path_buf();
+    let files = collect_files(&[dir_path], None)?;
+    if files.is_empty() {
+        return Err(format!("no source files found in {}", dir.display()));
+    }
+
+    eprintln!("preprompt benchmark");
+    eprintln!("===================");
+    eprintln!();
+
+    // --- Minify benchmarks ---
+    eprintln!("Minify:");
+    eprintln!(
+        "{:<30} {:>10} {:>10} {:>10} {:>10}",
+        "File", "Original", "Minified", "Savings", "Time"
+    );
+    eprintln!("{}", "-".repeat(74));
+
+    let opts = MinifyOptions::default();
+    let mut total_original = 0usize;
+    let mut total_minified = 0usize;
+
+    for (path, lang) in &files {
+        let source = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+
+        let start = Instant::now();
+        let result = minify::minify(&source, *lang, &opts)?;
+        let elapsed = start.elapsed();
+
+        total_original += result.original_bytes;
+        total_minified += result.minified_bytes;
+
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+        eprintln!(
+            "{:<30} {:>10} {:>10} {:>9.1}% {:>8.2}ms",
+            name,
+            format_bytes(result.original_bytes),
+            format_bytes(result.minified_bytes),
+            result.savings_percent(),
+            elapsed.as_secs_f64() * 1000.0,
+        );
+    }
+
+    let total_savings = if total_original > 0 {
+        (1.0 - (total_minified as f64 / total_original as f64)) * 100.0
+    } else {
+        0.0
+    };
+    eprintln!("{}", "-".repeat(74));
+    eprintln!(
+        "{:<30} {:>10} {:>10} {:>9.1}%",
+        "TOTAL",
+        format_bytes(total_original),
+        format_bytes(total_minified),
+        total_savings,
+    );
+
+    // --- Context extraction benchmarks ---
+    eprintln!();
+    eprintln!("Context extraction (query: \"{query}\", budget: {budget_bytes} bytes):");
+    eprintln!(
+        "{:<30} {:>10} {:>10} {:>10} {:>12} {:>10}",
+        "File", "Original", "Output", "Savings", "Symbols", "Time"
+    );
+    eprintln!("{}", "-".repeat(86));
+
+    let mut ctx_total_original = 0usize;
+    let mut ctx_total_output = 0usize;
+
+    for (path, lang) in &files {
+        let source = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+
+        let start = Instant::now();
+        let result = budget::extract_context(&source, *lang, query, budget_bytes)?;
+        let elapsed = start.elapsed();
+
+        ctx_total_original += result.original_bytes;
+        ctx_total_output += result.output_bytes;
+
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
+        eprintln!(
+            "{:<30} {:>10} {:>10} {:>9.1}% {:>5}/{:<5} {:>8.2}ms",
+            name,
+            format_bytes(result.original_bytes),
+            format_bytes(result.output_bytes),
+            result.savings_percent(),
+            result.symbols_included,
+            result.symbols_total,
+            elapsed.as_secs_f64() * 1000.0,
+        );
+    }
+
+    let ctx_total_savings = if ctx_total_original > 0 {
+        (1.0 - (ctx_total_output as f64 / ctx_total_original as f64)) * 100.0
+    } else {
+        0.0
+    };
+    eprintln!("{}", "-".repeat(86));
+    eprintln!(
+        "{:<30} {:>10} {:>10} {:>9.1}%",
+        "TOTAL",
+        format_bytes(ctx_total_original),
+        format_bytes(ctx_total_output),
+        ctx_total_savings,
+    );
+
+    Ok(())
+}
+
+fn format_bytes(n: usize) -> String {
+    if n >= 1024 {
+        format!("{:.1}K", n as f64 / 1024.0)
+    } else {
+        format!("{n}B")
+    }
 }
 
 fn print_minify_stats(name: &str, result: &minify::MinifyResult) {

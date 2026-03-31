@@ -91,6 +91,12 @@ preprompt context --query "fix the auth bug" --budget 4000 src/
 
 # Context extraction with stats
 preprompt context --query "authentication" --budget 2000 --stats src/
+
+# Run benchmarks on fixture files
+preprompt bench
+
+# Benchmark with custom query and budget
+preprompt bench --query "authentication" --budget 2000
 ```
 
 ### Context extraction
@@ -104,6 +110,45 @@ The `context` subcommand extracts only the code relevant to your query, within a
 5. Applies minification to the output
 
 This is the highest-impact feature — it can reduce a large codebase to just the relevant context, achieving **90%+ savings**.
+
+## Claude Code integration
+
+### As an MCP server
+
+preprompt ships a standalone MCP server binary (`preprompt-mcp`) that exposes `minify` and `context` as tools over JSON-RPC/stdio.
+
+Add to your Claude Code MCP settings (`~/.claude/settings.json` or project `.claude/settings.json`):
+
+```json
+{
+  "mcpServers": {
+    "preprompt": {
+      "command": "preprompt-mcp"
+    }
+  }
+}
+```
+
+Claude Code will then have access to two tools:
+- **minify** — Minify source code with AST-aware comment processing
+- **context** — Extract relevant code context for a query within a byte budget
+
+### As a Claude Code hook
+
+You can also run preprompt automatically on file reads by configuring a hook in `.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Read",
+        "command": "preprompt minify \"$TOOL_INPUT_FILE_PATH\" 2>/dev/null || cat \"$TOOL_INPUT_FILE_PATH\""
+      }
+    ]
+  }
+}
+```
 
 ## Building from source
 
