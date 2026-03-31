@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 use preprompt::budget;
 use preprompt::detect::Lang;
 use preprompt::minify::{self, MinifyOptions};
+use preprompt::tokens::TokenCounter;
 
 #[derive(Parser)]
 #[command(
@@ -96,6 +97,11 @@ fn main() {
 
 fn run_minify(files: &[PathBuf], stats: bool, lang_override: Option<&str>) -> Result<(), String> {
     let opts = MinifyOptions::default();
+    let counter = if stats {
+        Some(TokenCounter::new())
+    } else {
+        None
+    };
 
     if files.is_empty() {
         let mut source = String::new();
@@ -113,8 +119,8 @@ fn run_minify(files: &[PathBuf], stats: bool, lang_override: Option<&str>) -> Re
         let result = minify::minify(&source, lang, &opts)?;
         print!("{}", result.output);
 
-        if stats {
-            print_minify_stats("<stdin>", &result);
+        if let Some(ref counter) = counter {
+            print_minify_stats("<stdin>", &source, &result, counter);
         }
     } else {
         for path in files {
@@ -131,8 +137,8 @@ fn run_minify(files: &[PathBuf], stats: bool, lang_override: Option<&str>) -> Re
 
             let result = minify::minify(&source, lang, &opts)?;
 
-            if stats {
-                print_minify_stats(&path.display().to_string(), &result);
+            if let Some(ref counter) = counter {
+                print_minify_stats(&path.display().to_string(), &source, &result, counter);
             }
 
             print!("{}", result.output);
@@ -155,6 +161,7 @@ fn run_context(
 
     // Process each file and concatenate results within the total budget
     let mut total_output = String::new();
+    let mut all_sources = String::new();
     let mut remaining_budget = budget_bytes;
     let mut total_original = 0usize;
     let mut total_symbols_included = 0usize;
@@ -169,6 +176,10 @@ fn run_context(
 
         let source = fs::read_to_string(path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+
+        if stats {
+            all_sources.push_str(&source);
+        }
 
         let result = budget::extract_context(&source, *lang, query, remaining_budget)?;
 
@@ -188,16 +199,29 @@ fn run_context(
     print!("{total_output}");
 
     if stats {
+        let counter = TokenCounter::new();
+        let orig_tokens = counter.count(&all_sources);
+        let out_tokens = counter.count(&total_output);
+        let byte_savings = if total_original > 0 {
+            (1.0 - (total_output.len() as f64 / total_original as f64)) * 100.0
+        } else {
+            0.0
+        };
+        let token_savings = if orig_tokens > 0 {
+            (1.0 - (out_tokens as f64 / orig_tokens as f64)) * 100.0
+        } else {
+            0.0
+        };
         eprintln!(
-            "Context: {orig} bytes → {out} bytes ({savings:.1}% savings), \
-             {inc}/{total} symbols included, {files} files processed",
+            "Context: {orig}B → {out}B ({bs:.1}% bytes), \
+             {ot} → {mt} tokens ({ts:.1}% tokens), \
+             {inc}/{total} symbols, {files} files",
             orig = total_original,
             out = total_output.len(),
-            savings = if total_original > 0 {
-                (1.0 - (total_output.len() as f64 / total_original as f64)) * 100.0
-            } else {
-                0.0
-            },
+            bs = byte_savings,
+            ot = orig_tokens,
+            mt = out_tokens,
+            ts = token_savings,
             inc = total_symbols_included,
             total = total_symbols,
             files = file_list.len(),
@@ -277,6 +301,8 @@ fn run_bench(dir: &Path, query: &str, budget_bytes: usize) -> Result<(), String>
         return Err(format!("no source files found in {}", dir.display()));
     }
 
+    let counter = TokenCounter::new();
+
     eprintln!("preprompt benchmark");
     eprintln!("===================");
     eprintln!();
@@ -284,14 +310,16 @@ fn run_bench(dir: &Path, query: &str, budget_bytes: usize) -> Result<(), String>
     // --- Minify benchmarks ---
     eprintln!("Minify:");
     eprintln!(
-        "{:<30} {:>10} {:>10} {:>10} {:>10}",
-        "File", "Original", "Minified", "Savings", "Time"
+        "{:<25} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+        "File", "Orig B", "Min B", "B %", "Orig T", "Min T", "T %", "Time"
     );
-    eprintln!("{}", "-".repeat(74));
+    eprintln!("{}", "-".repeat(89));
 
     let opts = MinifyOptions::default();
     let mut total_original = 0usize;
     let mut total_minified = 0usize;
+    let mut total_orig_tokens = 0usize;
+    let mut total_min_tokens = 0usize;
 
     for (path, lang) in &files {
         let source = fs::read_to_string(path)
@@ -301,45 +329,69 @@ fn run_bench(dir: &Path, query: &str, budget_bytes: usize) -> Result<(), String>
         let result = minify::minify(&source, *lang, &opts)?;
         let elapsed = start.elapsed();
 
+        let orig_tokens = counter.count(&source);
+        let min_tokens = counter.count(&result.output);
+
         total_original += result.original_bytes;
         total_minified += result.minified_bytes;
+        total_orig_tokens += orig_tokens;
+        total_min_tokens += min_tokens;
+
+        let token_savings = if orig_tokens > 0 {
+            (1.0 - (min_tokens as f64 / orig_tokens as f64)) * 100.0
+        } else {
+            0.0
+        };
 
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
         eprintln!(
-            "{:<30} {:>10} {:>10} {:>9.1}% {:>8.2}ms",
+            "{:<25} {:>8} {:>8} {:>7.1}% {:>8} {:>8} {:>7.1}% {:>6.1}ms",
             name,
             format_bytes(result.original_bytes),
             format_bytes(result.minified_bytes),
             result.savings_percent(),
+            orig_tokens,
+            min_tokens,
+            token_savings,
             elapsed.as_secs_f64() * 1000.0,
         );
     }
 
-    let total_savings = if total_original > 0 {
+    let total_byte_savings = if total_original > 0 {
         (1.0 - (total_minified as f64 / total_original as f64)) * 100.0
     } else {
         0.0
     };
-    eprintln!("{}", "-".repeat(74));
+    let total_token_savings = if total_orig_tokens > 0 {
+        (1.0 - (total_min_tokens as f64 / total_orig_tokens as f64)) * 100.0
+    } else {
+        0.0
+    };
+    eprintln!("{}", "-".repeat(89));
     eprintln!(
-        "{:<30} {:>10} {:>10} {:>9.1}%",
+        "{:<25} {:>8} {:>8} {:>7.1}% {:>8} {:>8} {:>7.1}%",
         "TOTAL",
         format_bytes(total_original),
         format_bytes(total_minified),
-        total_savings,
+        total_byte_savings,
+        total_orig_tokens,
+        total_min_tokens,
+        total_token_savings,
     );
 
     // --- Context extraction benchmarks ---
     eprintln!();
     eprintln!("Context extraction (query: \"{query}\", budget: {budget_bytes} bytes):");
     eprintln!(
-        "{:<30} {:>10} {:>10} {:>10} {:>12} {:>10}",
-        "File", "Original", "Output", "Savings", "Symbols", "Time"
+        "{:<25} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>10} {:>8}",
+        "File", "Orig B", "Out B", "B %", "Orig T", "Out T", "T %", "Symbols", "Time"
     );
-    eprintln!("{}", "-".repeat(86));
+    eprintln!("{}", "-".repeat(107));
 
     let mut ctx_total_original = 0usize;
     let mut ctx_total_output = 0usize;
+    let mut ctx_total_orig_tokens = 0usize;
+    let mut ctx_total_out_tokens = 0usize;
 
     for (path, lang) in &files {
         let source = fs::read_to_string(path)
@@ -349,34 +401,56 @@ fn run_bench(dir: &Path, query: &str, budget_bytes: usize) -> Result<(), String>
         let result = budget::extract_context(&source, *lang, query, budget_bytes)?;
         let elapsed = start.elapsed();
 
+        let orig_tokens = counter.count(&source);
+        let out_tokens = counter.count(&result.output);
+
         ctx_total_original += result.original_bytes;
         ctx_total_output += result.output_bytes;
+        ctx_total_orig_tokens += orig_tokens;
+        ctx_total_out_tokens += out_tokens;
+
+        let token_savings = if orig_tokens > 0 {
+            (1.0 - (out_tokens as f64 / orig_tokens as f64)) * 100.0
+        } else {
+            0.0
+        };
 
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?");
         eprintln!(
-            "{:<30} {:>10} {:>10} {:>9.1}% {:>5}/{:<5} {:>8.2}ms",
+            "{:<25} {:>8} {:>8} {:>7.1}% {:>8} {:>8} {:>7.1}% {:>4}/{:<4} {:>6.1}ms",
             name,
             format_bytes(result.original_bytes),
             format_bytes(result.output_bytes),
             result.savings_percent(),
+            orig_tokens,
+            out_tokens,
+            token_savings,
             result.symbols_included,
             result.symbols_total,
             elapsed.as_secs_f64() * 1000.0,
         );
     }
 
-    let ctx_total_savings = if ctx_total_original > 0 {
+    let ctx_byte_savings = if ctx_total_original > 0 {
         (1.0 - (ctx_total_output as f64 / ctx_total_original as f64)) * 100.0
     } else {
         0.0
     };
-    eprintln!("{}", "-".repeat(86));
+    let ctx_token_savings = if ctx_total_orig_tokens > 0 {
+        (1.0 - (ctx_total_out_tokens as f64 / ctx_total_orig_tokens as f64)) * 100.0
+    } else {
+        0.0
+    };
+    eprintln!("{}", "-".repeat(107));
     eprintln!(
-        "{:<30} {:>10} {:>10} {:>9.1}%",
+        "{:<25} {:>8} {:>8} {:>7.1}% {:>8} {:>8} {:>7.1}%",
         "TOTAL",
         format_bytes(ctx_total_original),
         format_bytes(ctx_total_output),
-        ctx_total_savings,
+        ctx_byte_savings,
+        ctx_total_orig_tokens,
+        ctx_total_out_tokens,
+        ctx_token_savings,
     );
 
     Ok(())
@@ -390,11 +464,26 @@ fn format_bytes(n: usize) -> String {
     }
 }
 
-fn print_minify_stats(name: &str, result: &minify::MinifyResult) {
+fn print_minify_stats(
+    name: &str,
+    source: &str,
+    result: &minify::MinifyResult,
+    counter: &TokenCounter,
+) {
+    let orig_tokens = counter.count(source);
+    let min_tokens = counter.count(&result.output);
+    let token_savings = if orig_tokens > 0 {
+        (1.0 - (min_tokens as f64 / orig_tokens as f64)) * 100.0
+    } else {
+        0.0
+    };
     eprintln!(
-        "{name}: {orig} bytes → {min} bytes ({savings:.1}% savings)",
+        "{name}: {orig}B → {min}B ({bs:.1}% bytes), {ot} → {mt} tokens ({ts:.1}% tokens)",
         orig = result.original_bytes,
         min = result.minified_bytes,
-        savings = result.savings_percent(),
+        bs = result.savings_percent(),
+        ot = orig_tokens,
+        mt = min_tokens,
+        ts = token_savings,
     );
 }

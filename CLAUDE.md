@@ -36,7 +36,8 @@ Two pipelines:
 - `minify.rs` — Walks the AST, groups consecutive doc comments, applies comment-aware replacements, and collapses blank lines. Handles Python docstrings (expression_statement > string) as a special case.
 - `relevance.rs` — Extracts top-level symbols (functions, classes, structs, traits, etc.) from AST. Scores symbols by keyword matching against a query string with stem-aware comparison. Propagates relevance through dependency chains.
 - `budget.rs` — Enforces byte budgets by including symbols ranked by relevance score, always including imports, and resolving dependencies of included symbols. Applies minification to the extracted context.
-- `main.rs` — CLI using clap with `minify` and `context` subcommands. Supports directory scanning with auto-skip of non-source dirs.
+- `tokens.rs` — Token counting using tiktoken's o200k_base encoding (closest approximation to Claude's tokenizer). Used for reporting token-level savings in `--stats` and `bench`.
+- `main.rs` — CLI using clap with `minify`, `context`, and `bench` subcommands. Supports directory scanning with auto-skip of non-source dirs.
 
 ## Key Design Decisions
 
