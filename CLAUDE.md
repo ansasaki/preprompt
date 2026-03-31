@@ -10,26 +10,31 @@ preprompt is a Rust CLI tool that reduces token consumption for AI code assistan
 
 ```bash
 cargo build              # Build
-cargo test               # Run all tests (17 unit tests)
+cargo test               # Run all tests
 cargo test <test_name>   # Run a single test, e.g. cargo test minify_python_with_docstring
 cargo fmt                # Format (always run before committing)
 cargo clippy --all-targets --all-features --workspace -- -D clippy::all  # Lint (must pass clean)
 cargo run -- minify <files>           # Minify files
 cargo run -- minify --stats <files>   # Minify with before/after byte stats
 cargo run -- minify --lang py         # Pipe mode with explicit language
+cargo run -- context --query "..." --budget N <files/dirs>  # Extract relevant context
 ```
 
 Always run `cargo fmt` to fix formatting and `cargo clippy --all-targets --all-features --workspace -- -D clippy::all` to check for issues before committing.
 
 ## Architecture
 
-The processing pipeline: **detect language -> parse AST -> classify comments -> apply replacements -> collapse whitespace**.
+Two pipelines:
+1. **Minify**: detect language -> parse AST -> classify comments -> apply replacements -> collapse whitespace
+2. **Context**: detect language -> parse AST -> extract symbols -> score by query relevance -> enforce byte budget -> minify included symbols
 
 - `detect.rs` — Maps file extensions to tree-sitter grammars. Supports Python, JS, TS, TSX, Rust, Go.
 - `parse.rs` — Thin wrapper around tree-sitter that produces ASTs.
-- `comments.rs` — Core innovation. Classifies comments into 6 categories (ApiDoc, Intent, Signal, License, Redundant, Generic) and compresses verbose docstrings while preserving meaning. Handles Python/Google/NumPy/Javadoc/rustdoc/JSDoc formats.
+- `comments.rs` — Classifies comments into 6 categories (ApiDoc, Intent, Signal, License, Redundant, Generic) and compresses verbose docstrings while preserving meaning. Handles Python/Google/NumPy/Javadoc/rustdoc/JSDoc formats.
 - `minify.rs` — Walks the AST, groups consecutive doc comments, applies comment-aware replacements, and collapses blank lines. Handles Python docstrings (expression_statement > string) as a special case.
-- `main.rs` — CLI using clap with `minify` subcommand.
+- `relevance.rs` — Extracts top-level symbols (functions, classes, structs, traits, etc.) from AST. Scores symbols by keyword matching against a query string with stem-aware comparison. Propagates relevance through dependency chains.
+- `budget.rs` — Enforces byte budgets by including symbols ranked by relevance score, always including imports, and resolving dependencies of included symbols. Applies minification to the extracted context.
+- `main.rs` — CLI using clap with `minify` and `context` subcommands. Supports directory scanning with auto-skip of non-source dirs.
 
 ## Key Design Decisions
 
@@ -37,3 +42,5 @@ The processing pipeline: **detect language -> parse AST -> classify comments -> 
 - Consecutive doc comment lines (e.g., multiple `///` in Rust) are grouped and compressed as a single block.
 - Python string literals must not be confused with docstrings — only `expression_statement > string` at the start of function/class/module bodies are treated as docstrings.
 - Replacements are applied from end-to-start to keep byte offsets valid; overlapping replacements are deduplicated.
+- Relevance scoring uses both substring matching and stem-aware prefix matching (shared prefix >= 4 chars) so "authenticate" matches query "authentication".
+- Dependency propagation: if a high-scoring symbol references another symbol, the referenced symbol gets a relevance boost.
