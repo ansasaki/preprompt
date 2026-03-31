@@ -1,0 +1,39 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project
+
+preprompt is a Rust CLI tool that reduces token consumption for AI code assistants by preprocessing code context. It uses tree-sitter AST parsing to intelligently compress code while preserving semantic meaning — especially comment intent.
+
+## Build & Test Commands
+
+```bash
+cargo build              # Build
+cargo test               # Run all tests (17 unit tests)
+cargo test <test_name>   # Run a single test, e.g. cargo test minify_python_with_docstring
+cargo fmt                # Format (always run before committing)
+cargo clippy --all-targets --all-features --workspace -- -D clippy::all  # Lint (must pass clean)
+cargo run -- minify <files>           # Minify files
+cargo run -- minify --stats <files>   # Minify with before/after byte stats
+cargo run -- minify --lang py         # Pipe mode with explicit language
+```
+
+Always run `cargo fmt` to fix formatting and `cargo clippy --all-targets --all-features --workspace -- -D clippy::all` to check for issues before committing.
+
+## Architecture
+
+The processing pipeline: **detect language -> parse AST -> classify comments -> apply replacements -> collapse whitespace**.
+
+- `detect.rs` — Maps file extensions to tree-sitter grammars. Supports Python, JS, TS, TSX, Rust, Go.
+- `parse.rs` — Thin wrapper around tree-sitter that produces ASTs.
+- `comments.rs` — Core innovation. Classifies comments into 6 categories (ApiDoc, Intent, Signal, License, Redundant, Generic) and compresses verbose docstrings while preserving meaning. Handles Python/Google/NumPy/Javadoc/rustdoc/JSDoc formats.
+- `minify.rs` — Walks the AST, groups consecutive doc comments, applies comment-aware replacements, and collapses blank lines. Handles Python docstrings (expression_statement > string) as a special case.
+- `main.rs` — CLI using clap with `minify` subcommand.
+
+## Key Design Decisions
+
+- Comments are NOT simply stripped. They're classified by value: intent/signal comments are preserved, API docs are compressed, license headers and redundant comments are removed.
+- Consecutive doc comment lines (e.g., multiple `///` in Rust) are grouped and compressed as a single block.
+- Python string literals must not be confused with docstrings — only `expression_statement > string` at the start of function/class/module bodies are treated as docstrings.
+- Replacements are applied from end-to-start to keep byte offsets valid; overlapping replacements are deduplicated.
