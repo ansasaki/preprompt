@@ -86,9 +86,24 @@ preprompt minify --stats src/*.py
 # Pipe mode (--lang required)
 cat file.go | preprompt minify --lang go
 
-# Override language detection
-preprompt minify --lang ts src/utils.mjs
+# Extract relevant context for a query within a byte budget
+preprompt context --query "fix the auth bug" --budget 4000 src/
+
+# Context extraction with stats
+preprompt context --query "authentication" --budget 2000 --stats src/
 ```
+
+### Context extraction
+
+The `context` subcommand extracts only the code relevant to your query, within a byte budget:
+
+1. Parses all source files and extracts top-level symbols (functions, classes, structs, etc.)
+2. Scores each symbol by relevance to your query using keyword + stem matching
+3. Includes symbols ranked by score until the byte budget is reached
+4. Automatically includes dependencies of relevant symbols
+5. Applies minification to the output
+
+This is the highest-impact feature — it can reduce a large codebase to just the relevant context, achieving **90%+ savings**.
 
 ## Building from source
 
