@@ -22,6 +22,7 @@ cargo run -- minify --map map.json <files>      # Minify and write symbol map
 cargo run -- minify --markers <files>           # Minify with structural markers
 cargo run -- apply --map map.json --edits edits.json         # Apply edits using symbol map
 cargo run -- apply --map map.json --edits edits.json --dry-run  # Preview edits
+cargo run -- translate-edit --original src/auth.py --minified min.py --map map.json --old-string "..."  # Translate minified old_string to original
 cargo run --bin preprompt -- bench              # Run benchmarks on fixture files
 cargo run --bin preprompt -- bench --dir path/  # Benchmark custom directory
 ```

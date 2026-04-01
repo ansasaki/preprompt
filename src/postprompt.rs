@@ -5,7 +5,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::detect::Lang;
-use crate::mapping::{SymbolMap, SymbolMapping, lookup_symbol};
+use crate::mapping::{FileMap, SymbolMap, SymbolMapping, find_symbol_at_offset, lookup_symbol};
 use crate::parse;
 use crate::relevance;
 
@@ -194,6 +194,166 @@ fn resolved_from_mapping(sym: &SymbolMapping, edit: &Edit) -> ResolvedEdit {
     }
 }
 
+/// Translate an old_string from minified-file coordinates back to original-file coordinates.
+///
+/// Returns the translated old_string that will match the original file,
+/// or an error if translation is not possible.
+pub fn translate_old_string(
+    old_string: &str,
+    original_source: &str,
+    minified_source: &str,
+    file_map: &FileMap,
+) -> Result<String, String> {
+    // Fast path: old_string already matches original (code-only edits, ~90% of cases)
+    if original_source.contains(old_string) {
+        return Ok(old_string.to_string());
+    }
+
+    // Find old_string in the minified source
+    let match_start = minified_source
+        .find(old_string)
+        .ok_or("old_string not found in minified source")?;
+    let match_end = match_start + old_string.len();
+
+    // Find the enclosing symbol
+    let sym = find_symbol_at_offset(file_map, match_start)
+        .ok_or("old_string falls outside any mapped symbol")?;
+
+    // Verify the entire old_string is within this symbol
+    if match_end > sym.minified_bytes.1 {
+        return Err("old_string spans multiple symbols — use apply_edits instead".to_string());
+    }
+
+    // Extract minified and original symbol text
+    let min_text = safe_slice(minified_source, sym.minified_bytes.0, sym.minified_bytes.1)?;
+    let orig_text = safe_slice(original_source, sym.original_bytes.0, sym.original_bytes.1)?;
+
+    // Build line-level correspondence by matching code lines
+    let min_lines: Vec<&str> = min_text.lines().collect();
+    let orig_lines: Vec<&str> = orig_text.lines().collect();
+
+    // Determine which minified lines are covered by old_string
+    let rel_start = match_start - sym.minified_bytes.0;
+    let rel_end = match_end - sym.minified_bytes.0;
+    let first_min_line = min_text[..rel_start].matches('\n').count();
+    let last_min_line = min_text[..rel_end.min(min_text.len())]
+        .matches('\n')
+        .count();
+
+    // Build a mapping from minified line index to original line index
+    // by matching identical (trimmed) code lines in order
+    let line_map = build_line_map(&min_lines, &orig_lines);
+
+    // Find the original line range corresponding to the minified line range
+    let first_orig = line_map
+        .iter()
+        .find(|(m, _)| *m >= first_min_line)
+        .map(|(_, o)| *o);
+    let last_orig = line_map
+        .iter()
+        .rev()
+        .find(|(m, _)| *m <= last_min_line)
+        .map(|(_, o)| *o);
+
+    match (first_orig, last_orig) {
+        (Some(first), Some(last)) => {
+            // Expand to include any comment lines immediately before the first matched line
+            // and after the last matched line within the symbol
+            let expanded_first = expand_backward(&orig_lines, first);
+            let expanded_last = expand_forward(&orig_lines, last);
+
+            let result: Vec<&str> = orig_lines[expanded_first..=expanded_last].to_vec();
+            Ok(result.join("\n"))
+        }
+        _ => {
+            Err("could not map old_string lines to original — use apply_edits instead".to_string())
+        }
+    }
+}
+
+/// Build an ordered mapping from minified line indices to original line indices
+/// by matching identical lines (after trimming).
+fn build_line_map(min_lines: &[&str], orig_lines: &[&str]) -> Vec<(usize, usize)> {
+    let mut map = Vec::new();
+    let mut orig_cursor = 0;
+
+    for (mi, min_line) in min_lines.iter().enumerate() {
+        let trimmed = min_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Skip comment-only lines for matching (they may have been compressed)
+        if is_comment_line(trimmed) {
+            continue;
+        }
+        // Find this code line in the original, starting from where we left off
+        for (oi, orig_line) in orig_lines.iter().enumerate().skip(orig_cursor) {
+            if orig_line.trim() == trimmed {
+                map.push((mi, oi));
+                orig_cursor = oi + 1;
+                break;
+            }
+        }
+    }
+
+    map
+}
+
+/// Check if a line is a comment (starts with //, #, /*, or *)
+fn is_comment_line(trimmed: &str) -> bool {
+    trimmed.starts_with("//")
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+        || trimmed.starts_with("*/")
+}
+
+/// Expand backward from `line` to include preceding comment/blank lines within the symbol.
+fn expand_backward(lines: &[&str], line: usize) -> usize {
+    let mut pos = line;
+    while pos > 0 {
+        let prev = lines[pos - 1].trim();
+        if prev.is_empty()
+            || is_comment_line(prev)
+            || prev.starts_with("\"\"\"")
+            || prev.starts_with("'''")
+        {
+            pos -= 1;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+/// Expand forward from `line` to include following comment/blank lines within the symbol.
+fn expand_forward(lines: &[&str], line: usize) -> usize {
+    let mut pos = line;
+    while pos + 1 < lines.len() {
+        let next = lines[pos + 1].trim();
+        if next.is_empty()
+            || is_comment_line(next)
+            || next.starts_with("\"\"\"")
+            || next.starts_with("'''")
+        {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn safe_slice(s: &str, start: usize, end: usize) -> Result<&str, String> {
+    if start > s.len() || end > s.len() || start > end {
+        return Err(format!(
+            "byte range {start}..{end} out of bounds for string of length {}",
+            s.len()
+        ));
+    }
+    Ok(&s[start..end])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,5 +501,78 @@ mod tests {
         let result = apply_edits(&map, &edits, false).unwrap();
         assert_eq!(result.edits_applied, 0);
         assert_eq!(result.edits_failed.len(), 1);
+    }
+
+    #[test]
+    fn translate_exact_match_fast_path() {
+        let original = "def foo():\n    return 1\n\ndef bar():\n    return 2\n";
+        let (file_map, minified) =
+            build_file_map_with_minify("test.py", original, Lang::Python).unwrap();
+
+        // Code-only old_string matches original directly
+        let old_string = "    return 1";
+        let result = translate_old_string(old_string, original, &minified, &file_map).unwrap();
+        assert_eq!(result, old_string);
+    }
+
+    #[test]
+    fn translate_compressed_comment() {
+        let original = r#"def authenticate_user(username, password):
+    """
+    Authenticate a user by their username and password.
+
+    This function looks up the user in the database, verifies the
+    password hash using bcrypt.
+
+    Args:
+        username: The username to authenticate.
+        password: The plaintext password to verify.
+
+    Returns:
+        The authenticated User object, or None if authentication fails.
+    """
+    user = db.find_user(username)
+    return user
+"#;
+        let (file_map, minified) =
+            build_file_map_with_minify("test.py", original, Lang::Python).unwrap();
+
+        // The minified version has a compressed docstring.
+        // An old_string that includes the compressed comment won't match the original.
+        // Find a compressed comment line in the minified output.
+        assert!(minified.contains("user = db.find_user(username)"));
+
+        // Build an old_string from the minified that includes the compressed comment + code
+        let min_lines: Vec<&str> = minified.lines().collect();
+        // Find the compressed comment line (should be line 1, after the def)
+        let comment_line = min_lines
+            .iter()
+            .find(|l| l.trim().starts_with('#') && l.contains("Authenticate"))
+            .expect("should find compressed comment");
+
+        let old_string = format!("{}\n    user = db.find_user(username)", comment_line);
+        let result = translate_old_string(&old_string, original, &minified, &file_map);
+
+        // Should succeed and the result should contain the original docstring + the code line
+        assert!(result.is_ok(), "translation should succeed: {:?}", result);
+        let translated = result.unwrap();
+        assert!(
+            translated.contains("user = db.find_user(username)"),
+            "should contain the code line"
+        );
+        assert!(
+            original.contains(&translated),
+            "translated text should be a substring of the original"
+        );
+    }
+
+    #[test]
+    fn translate_not_found_in_minified() {
+        let original = "def foo():\n    pass\n";
+        let (file_map, minified) =
+            build_file_map_with_minify("test.py", original, Lang::Python).unwrap();
+
+        let result = translate_old_string("nonexistent text", original, &minified, &file_map);
+        assert!(result.is_err());
     }
 }
