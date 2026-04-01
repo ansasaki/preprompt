@@ -17,7 +17,12 @@ cargo clippy --all-targets --all-features --workspace -- -D clippy::all  # Lint 
 cargo run -- minify <files>           # Minify files
 cargo run -- minify --stats <files>   # Minify with before/after byte stats
 cargo run -- minify --lang py         # Pipe mode with explicit language
-cargo run -- context --query "..." --budget N <files/dirs/globs>  # Extract relevant context
+cargo run -- context --query "..." --budget N <files/dirs/globs>  # Extract relevant context (N = token budget)
+cargo run -- context --query "..." --byte-budget N <files/dirs/globs>  # Extract with byte budget
+cargo run -- context --query "..." --preview <files/dirs/globs>  # Preview: show symbol table of contents
+cargo run -- stats                         # Show cumulative token savings and cost estimates
+cargo run -- stats --model opus            # Show with opus pricing
+cargo run -- stats --reset                 # Reset cumulative stats
 cargo run -- minify --map map.json <files>      # Minify and write symbol map
 cargo run -- minify --markers <files>           # Minify with structural markers
 cargo run -- apply --map map.json --edits edits.json         # Apply edits using symbol map
@@ -33,7 +38,7 @@ Always run `cargo fmt` to fix formatting and `cargo clippy --all-targets --all-f
 
 Three pipelines:
 1. **Minify**: detect language -> parse AST -> classify comments -> apply replacements -> collapse whitespace
-2. **Context**: detect language -> parse AST -> extract symbols -> score by query relevance -> enforce byte budget -> minify included symbols
+2. **Context**: detect language -> parse AST -> extract symbols -> score by query relevance -> enforce token budget -> minify included symbols
 3. **Apply (postprompt)**: load symbol map -> resolve edits to original positions -> apply edits to original files
 
 - `detect.rs` — Maps file extensions to tree-sitter grammars. Supports Python, JS, TS, TSX, Rust, Go.
@@ -41,12 +46,13 @@ Three pipelines:
 - `comments.rs` — Classifies comments into 6 categories (ApiDoc, Intent, Signal, License, Redundant, Generic) and compresses verbose docstrings while preserving meaning. Handles Python/Google/NumPy/Javadoc/rustdoc/JSDoc formats.
 - `minify.rs` — Walks the AST, groups consecutive doc comments, applies comment-aware replacements, and collapses blank lines. Handles Python docstrings (expression_statement > string) as a special case.
 - `relevance.rs` — Extracts top-level symbols (functions, classes, structs, traits, etc.) from AST. Scores symbols by keyword matching against a query string with stem-aware comparison. Propagates relevance through dependency chains.
-- `budget.rs` — Enforces byte budgets by including symbols ranked by relevance score, always including imports, and resolving dependencies of included symbols. Applies minification to the extracted context.
-- `tokens.rs` — Token counting using tiktoken's o200k_base encoding (closest approximation to Claude's tokenizer). Used for reporting token-level savings in `--stats` and `bench`.
+- `budget.rs` — Enforces token budgets (primary) and optional byte budgets (secondary) by including symbols ranked by relevance score. Supports preview mode (symbol table of contents). Always includes imports and resolves dependencies.
+- `tokens.rs` — Token counting using tiktoken's o200k_base encoding (closest approximation to Claude's tokenizer). Used for budget enforcement, stats, and bench.
+- `stats.rs` — Session-level and persistent token accounting. Tracks original/output tokens, calculates savings percentages and cost estimates. Supports Claude API pricing for haiku/sonnet/opus models.
 - `mapping.rs` — Symbol map: pairs original and minified positions for each symbol by extracting symbols from both versions and matching by name+kind. Supports structural marker injection (`// @preprompt file:symbol Lstart-end`).
 - `postprompt.rs` — Edit application using symbol maps. Supports replace, insert_before, insert_after, and delete actions. Falls back to AST-based symbol lookup when map lookup fails.
 - `files.rs` — File collection with glob pattern support. Recursively expands directories, skips hidden/non-source dirs, deduplicates results. Used by both CLI and MCP server.
-- `main.rs` — CLI using clap with `minify`, `context`, `bench`, `apply`, and `translate-edit` subcommands. Supports `--map` and `--markers` flags, glob patterns, directory scanning with auto-skip of non-source dirs.
+- `main.rs` — CLI using clap with `minify`, `context`, `bench`, `apply`, `translate-edit`, and `stats` subcommands. Supports `--map`, `--markers`, `--preview` flags, glob patterns, directory scanning with auto-skip of non-source dirs.
 
 ## Key Design Decisions
 

@@ -101,30 +101,65 @@ cat file.go | preprompt minify --lang go
 
 ### Context extraction
 
-Extract only the code relevant to a query, within a byte budget:
+Extract only the code relevant to a query, within a token budget:
 
 ```bash
-# Extract context matching a query (default budget: 4000 bytes)
+# Extract context matching a query (default budget: 1000 tokens)
 preprompt context --query "fix the auth bug" src/
 
 # Use glob patterns
 preprompt context --query "authentication" "src/**/*.py" "lib/**/*.py"
 
-# Set a custom byte budget
-preprompt context --query "authentication" --budget 2000 src/
+# Set a custom token budget
+preprompt context --query "authentication" --budget 500 src/
 
-# Show extraction statistics (bytes, tokens, symbols included)
-preprompt context --query "authentication" --budget 2000 --stats src/
+# Set a byte budget (secondary limit)
+preprompt context --query "authentication" --budget 500 --byte-budget 2000 src/
+
+# Show extraction statistics
+preprompt context --query "authentication" --budget 500 --stats src/
 ```
 
 How it works:
 1. Parses all source files and extracts top-level symbols (functions, classes, structs, etc.)
 2. Scores each symbol by relevance to your query using keyword + stem matching
-3. Includes symbols ranked by score until the byte budget is reached
+3. Includes symbols ranked by score until the token budget is reached
 4. Automatically includes dependencies of relevant symbols
 5. Applies minification to the output
 
 This is the highest-impact feature — it can reduce a large codebase to just the relevant context, achieving **45-50% token savings**.
+
+### Preview mode
+
+Before retrieving full code, see a table of contents of available symbols with scores, sizes, and token counts:
+
+```bash
+preprompt context --query "authentication" --preview src/
+```
+
+Output (JSON):
+```json
+{
+  "files": 12,
+  "symbols_total": 47,
+  "symbols_relevant": 8,
+  "total_bytes": 24500,
+  "total_tokens": 6200,
+  "symbols": [
+    {
+      "file": "src/auth.py",
+      "name": "authenticate_user",
+      "kind": "function",
+      "lines": [42, 68],
+      "bytes": 420,
+      "tokens": 105,
+      "score": 0.95
+    }
+  ]
+}
+```
+
+This lets you (or Claude) make informed budget decisions before requesting full code.
 
 ### Symbol maps and structural markers
 
@@ -263,6 +298,44 @@ preprompt apply --map map.json --edits edits.json --dry-run
 preprompt apply --map map.json --edits edits.json
 ```
 
+### Token accounting
+
+Track cumulative token savings and cost estimates across invocations:
+
+```bash
+# Show cumulative stats (model from PREPROMPT_MODEL env or "sonnet")
+preprompt stats
+
+# Show with specific model pricing
+preprompt stats --model opus
+
+# Reset cumulative statistics
+preprompt stats --reset
+```
+
+Sample output:
+```
+preprompt stats
+===============
+
+  Invocations:      15
+  Original tokens:  45000
+  Output tokens:    28000
+  Tokens saved:     17000 (37.8%)
+
+  Model:            sonnet
+  Est. savings:     $0.0510
+  First seen:       2026-04-01T10:00:00+00:00
+  Last updated:     2026-04-01T14:30:00+00:00
+```
+
+Supported pricing models: `haiku` ($1/M), `sonnet` ($3/M, default), `opus` ($5/M), `opus4` ($15/M).
+
+Set the model via environment variable for automatic detection:
+```bash
+export PREPROMPT_MODEL=opus
+```
+
 ### Benchmarking
 
 Measure reduction percentages and processing time across fixture files:
@@ -274,8 +347,8 @@ preprompt bench
 # Benchmark a custom directory
 preprompt bench --dir path/to/code/
 
-# Custom query and budget for context extraction benchmarks
-preprompt bench --query "authentication" --budget 2000
+# Custom query and token budget for context extraction benchmarks
+preprompt bench --query "authentication" --budget 500
 ```
 
 Sample output:
@@ -307,22 +380,28 @@ Add to your Claude Code MCP settings (`~/.claude/settings.json` or project `.cla
 {
   "mcpServers": {
     "preprompt": {
-      "command": "preprompt-mcp"
+      "command": "preprompt-mcp",
+      "env": { "PREPROMPT_MODEL": "sonnet" }
     }
   }
 }
 ```
+
+The `PREPROMPT_MODEL` environment variable sets the model for cost estimation in the `stats` tool. Supported values: `haiku`, `sonnet` (default), `opus`, `opus4`.
 
 Available tools:
 
 | Tool | Description | Key parameters |
 |---|---|---|
 | `minify` | Minify source code with AST-aware comment processing | `code`, `lang`, optional `map`, `markers` |
-| `context` | Extract relevant code context for a query within a budget | `code`, `lang`, `query`, optional `budget`, `map`, `markers` |
-| `context_files` | Search files on disk for relevant code context | `paths` (files/dirs/globs), `query`, optional `budget`, `lang`, `map`, `markers` |
+| `context` | Extract relevant code context for a query within a budget | `code`, `lang`, `query`, optional `budget`, `byte_budget`, `map`, `markers` |
+| `context_files` | Search files on disk for relevant code context | `paths` (files/dirs/globs), `query`, optional `budget`, `byte_budget`, `lang`, `map`, `markers`, `preview` |
 | `apply_edits` | Apply edits to original files using a symbol map | `symbol_map`, `edits`, optional `dry_run` |
+| `stats` | Get session token savings and cost estimates | optional `model` |
 
 When `map=true`, the `minify`, `context`, and `context_files` tools return a JSON object with both the `output` and the `symbol_map`, which can then be passed to `apply_edits`.
+
+The `budget` parameter is in **tokens** (default: 1000). Use `byte_budget` for an optional secondary byte limit.
 
 The `context_files` tool is the most useful for discovery — Claude can search a codebase for relevant symbols without reading all files first:
 
@@ -330,9 +409,39 @@ The `context_files` tool is the most useful for discovery — Claude can search 
 {
   "paths": ["src/", "lib/**/*.py"],
   "query": "authentication and session management",
-  "budget": 4000,
+  "budget": 500,
   "map": true,
   "markers": true
+}
+```
+
+Set `preview=true` to get a symbol table of contents before requesting full code:
+
+```json
+{
+  "paths": ["src/"],
+  "query": "authentication",
+  "preview": true
+}
+```
+
+The `stats` tool returns session-level token savings and cost estimates:
+
+```json
+{
+  "session": {
+    "invocations": 15,
+    "files_processed": 42,
+    "original_tokens": 45000,
+    "output_tokens": 28000,
+    "tokens_saved": 17000,
+    "savings_percent": 37.8,
+    "estimated_savings": {
+      "model": "sonnet",
+      "input_price_per_million": 3.0,
+      "dollars_saved": 0.051
+    }
+  }
 }
 ```
 
