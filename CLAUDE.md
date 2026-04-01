@@ -18,6 +18,10 @@ cargo run -- minify <files>           # Minify files
 cargo run -- minify --stats <files>   # Minify with before/after byte stats
 cargo run -- minify --lang py         # Pipe mode with explicit language
 cargo run -- context --query "..." --budget N <files/dirs>  # Extract relevant context
+cargo run -- minify --map map.json <files>      # Minify and write symbol map
+cargo run -- minify --markers <files>           # Minify with structural markers
+cargo run -- apply --map map.json --edits edits.json         # Apply edits using symbol map
+cargo run -- apply --map map.json --edits edits.json --dry-run  # Preview edits
 cargo run --bin preprompt -- bench              # Run benchmarks on fixture files
 cargo run --bin preprompt -- bench --dir path/  # Benchmark custom directory
 ```
@@ -26,9 +30,10 @@ Always run `cargo fmt` to fix formatting and `cargo clippy --all-targets --all-f
 
 ## Architecture
 
-Two pipelines:
+Three pipelines:
 1. **Minify**: detect language -> parse AST -> classify comments -> apply replacements -> collapse whitespace
 2. **Context**: detect language -> parse AST -> extract symbols -> score by query relevance -> enforce byte budget -> minify included symbols
+3. **Apply (postprompt)**: load symbol map -> resolve edits to original positions -> apply edits to original files
 
 - `detect.rs` — Maps file extensions to tree-sitter grammars. Supports Python, JS, TS, TSX, Rust, Go.
 - `parse.rs` — Thin wrapper around tree-sitter that produces ASTs.
@@ -37,7 +42,9 @@ Two pipelines:
 - `relevance.rs` — Extracts top-level symbols (functions, classes, structs, traits, etc.) from AST. Scores symbols by keyword matching against a query string with stem-aware comparison. Propagates relevance through dependency chains.
 - `budget.rs` — Enforces byte budgets by including symbols ranked by relevance score, always including imports, and resolving dependencies of included symbols. Applies minification to the extracted context.
 - `tokens.rs` — Token counting using tiktoken's o200k_base encoding (closest approximation to Claude's tokenizer). Used for reporting token-level savings in `--stats` and `bench`.
-- `main.rs` — CLI using clap with `minify`, `context`, and `bench` subcommands. Supports directory scanning with auto-skip of non-source dirs.
+- `mapping.rs` — Symbol map: pairs original and minified positions for each symbol by extracting symbols from both versions and matching by name+kind. Supports structural marker injection (`// @preprompt file:symbol Lstart-end`).
+- `postprompt.rs` — Edit application using symbol maps. Supports replace, insert_before, insert_after, and delete actions. Falls back to AST-based symbol lookup when map lookup fails.
+- `main.rs` — CLI using clap with `minify`, `context`, `bench`, and `apply` subcommands. Supports `--map` and `--markers` flags, directory scanning with auto-skip of non-source dirs.
 
 ## Key Design Decisions
 
@@ -47,3 +54,5 @@ Two pipelines:
 - Replacements are applied from end-to-start to keep byte offsets valid; overlapping replacements are deduplicated.
 - Relevance scoring uses both substring matching and stem-aware prefix matching (shared prefix >= 4 chars) so "authenticate" matches query "authentication".
 - Dependency propagation: if a high-scoring symbol references another symbol, the referenced symbol gets a relevance boost.
+- Symbol map uses double-extraction (symbols from original + minified) matched by name+kind, avoiding complex byte-offset tracking. This decouples mapping from minification internals.
+- Postprompt edits are applied end-to-start (same pattern as minification) to keep byte offsets valid when multiple edits target the same file.

@@ -7,7 +7,9 @@ use clap::{Parser, Subcommand};
 
 use preprompt::budget;
 use preprompt::detect::Lang;
+use preprompt::mapping;
 use preprompt::minify::{self, MinifyOptions};
+use preprompt::postprompt::{self, EditSet};
 use preprompt::tokens::TokenCounter;
 
 #[derive(Parser)]
@@ -22,6 +24,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Apply edits to original files using a symbol map
+    Apply {
+        /// Path to the symbol map JSON
+        #[arg(long)]
+        map: PathBuf,
+
+        /// Path to edits JSON (reads from stdin if not given)
+        #[arg(long)]
+        edits: Option<PathBuf>,
+
+        /// Show what would change without writing files
+        #[arg(long)]
+        dry_run: bool,
+    },
+
     /// Minify source code files using AST-aware comment processing
     Minify {
         /// Source files to minify. If none given, reads from stdin.
@@ -34,6 +51,14 @@ enum Commands {
         /// Override language detection (py, rs, js, ts, tsx, go)
         #[arg(long)]
         lang: Option<String>,
+
+        /// Write symbol map JSON to this file
+        #[arg(long)]
+        map: Option<PathBuf>,
+
+        /// Inject structural marker comments in output
+        #[arg(long)]
+        markers: bool,
     },
 
     /// Run benchmarks on fixture files showing reduction % and timing
@@ -71,6 +96,14 @@ enum Commands {
         /// Override language detection (py, rs, js, ts, tsx, go)
         #[arg(long)]
         lang: Option<String>,
+
+        /// Write symbol map JSON to this file
+        #[arg(long)]
+        map: Option<PathBuf>,
+
+        /// Inject structural marker comments in output
+        #[arg(long)]
+        markers: bool,
     },
 }
 
@@ -78,7 +111,18 @@ fn main() {
     let cli = Cli::parse();
 
     let result = match cli.command {
-        Commands::Minify { files, stats, lang } => run_minify(&files, stats, lang.as_deref()),
+        Commands::Apply {
+            map,
+            edits,
+            dry_run,
+        } => run_apply(&map, edits.as_deref(), dry_run),
+        Commands::Minify {
+            files,
+            stats,
+            lang,
+            map,
+            markers,
+        } => run_minify(&files, stats, lang.as_deref(), map.as_deref(), markers),
         Commands::Bench { dir, query, budget } => run_bench(&dir, &query, budget),
         Commands::Context {
             files,
@@ -86,7 +130,17 @@ fn main() {
             budget,
             stats,
             lang,
-        } => run_context(&files, &query, budget, stats, lang.as_deref()),
+            map,
+            markers,
+        } => run_context(
+            &files,
+            &query,
+            budget,
+            stats,
+            lang.as_deref(),
+            map.as_deref(),
+            markers,
+        ),
     };
 
     if let Err(e) = result {
@@ -95,13 +149,20 @@ fn main() {
     }
 }
 
-fn run_minify(files: &[PathBuf], stats: bool, lang_override: Option<&str>) -> Result<(), String> {
+fn run_minify(
+    files: &[PathBuf],
+    stats: bool,
+    lang_override: Option<&str>,
+    map_path: Option<&Path>,
+    markers: bool,
+) -> Result<(), String> {
     let opts = MinifyOptions::default();
     let counter = if stats {
         Some(TokenCounter::new())
     } else {
         None
     };
+    let mut file_maps = Vec::new();
 
     if files.is_empty() {
         let mut source = String::new();
@@ -117,7 +178,17 @@ fn run_minify(files: &[PathBuf], stats: bool, lang_override: Option<&str>) -> Re
         };
 
         let result = minify::minify(&source, lang, &opts)?;
-        print!("{}", result.output);
+        let mut output = result.output.clone();
+
+        if map_path.is_some() || markers {
+            let file_map = mapping::build_file_map("<stdin>", &source, &result.output, lang)?;
+            if markers {
+                output = mapping::inject_markers(&output, &file_map);
+            }
+            file_maps.push(file_map);
+        }
+
+        print!("{output}");
 
         if let Some(ref counter) = counter {
             print_minify_stats("<stdin>", &source, &result, counter);
@@ -136,13 +207,27 @@ fn run_minify(files: &[PathBuf], stats: bool, lang_override: Option<&str>) -> Re
             };
 
             let result = minify::minify(&source, lang, &opts)?;
+            let mut output = result.output.clone();
+
+            if map_path.is_some() || markers {
+                let path_str = path.display().to_string();
+                let file_map = mapping::build_file_map(&path_str, &source, &result.output, lang)?;
+                if markers {
+                    output = mapping::inject_markers(&output, &file_map);
+                }
+                file_maps.push(file_map);
+            }
 
             if let Some(ref counter) = counter {
                 print_minify_stats(&path.display().to_string(), &source, &result, counter);
             }
 
-            print!("{}", result.output);
+            print!("{output}");
         }
+    }
+
+    if let Some(map_path) = map_path {
+        write_symbol_map(&file_maps, map_path)?;
     }
 
     Ok(())
@@ -154,6 +239,8 @@ fn run_context(
     budget_bytes: usize,
     stats: bool,
     lang_override: Option<&str>,
+    map_path: Option<&Path>,
+    markers: bool,
 ) -> Result<(), String> {
     if files.is_empty() {
         return Err("at least one file is required for context extraction".to_string());
@@ -166,6 +253,7 @@ fn run_context(
     let mut total_original = 0usize;
     let mut total_symbols_included = 0usize;
     let mut total_symbols = 0usize;
+    let mut file_maps = Vec::new();
 
     let file_list = collect_files(files, lang_override)?;
 
@@ -191,12 +279,28 @@ fn run_context(
             if !total_output.is_empty() {
                 total_output.push_str(&format!("\n// --- {} ---\n", path.display()));
             }
-            total_output.push_str(&result.output);
+
+            let mut output_chunk = result.output.clone();
+
+            if map_path.is_some() || markers {
+                let path_str = path.display().to_string();
+                let file_map = mapping::build_file_map(&path_str, &source, &result.output, *lang)?;
+                if markers {
+                    output_chunk = mapping::inject_markers(&output_chunk, &file_map);
+                }
+                file_maps.push(file_map);
+            }
+
+            total_output.push_str(&output_chunk);
             remaining_budget = remaining_budget.saturating_sub(result.output_bytes);
         }
     }
 
     print!("{total_output}");
+
+    if let Some(map_path) = map_path {
+        write_symbol_map(&file_maps, map_path)?;
+    }
 
     if stats {
         let counter = TokenCounter::new();
@@ -291,6 +395,49 @@ fn collect_dir(
         }
     }
 
+    Ok(())
+}
+
+fn run_apply(map_path: &Path, edits_path: Option<&Path>, dry_run: bool) -> Result<(), String> {
+    let map_json = fs::read_to_string(map_path)
+        .map_err(|e| format!("failed to read map {}: {e}", map_path.display()))?;
+    let map: mapping::SymbolMap =
+        serde_json::from_str(&map_json).map_err(|e| format!("failed to parse map: {e}"))?;
+
+    let edits_json = match edits_path {
+        Some(path) => fs::read_to_string(path)
+            .map_err(|e| format!("failed to read edits {}: {e}", path.display()))?,
+        None => {
+            let mut buf = String::new();
+            io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| format!("failed to read edits from stdin: {e}"))?;
+            buf
+        }
+    };
+    let edits: EditSet =
+        serde_json::from_str(&edits_json).map_err(|e| format!("failed to parse edits: {e}"))?;
+
+    let result = postprompt::apply_edits(&map, &edits, dry_run)?;
+
+    eprintln!(
+        "Applied {applied} edit(s) to {files} file(s)",
+        applied = result.edits_applied,
+        files = result.files_modified.len(),
+    );
+    for (idx, err) in &result.edits_failed {
+        eprintln!("  edit #{}: {}", idx, err);
+    }
+
+    Ok(())
+}
+
+fn write_symbol_map(file_maps: &[mapping::FileMap], path: &Path) -> Result<(), String> {
+    let symbol_map = mapping::build_symbol_map(file_maps.to_vec());
+    let json = serde_json::to_string_pretty(&symbol_map)
+        .map_err(|e| format!("failed to serialize symbol map: {e}"))?;
+    fs::write(path, json).map_err(|e| format!("failed to write map to {}: {e}", path.display()))?;
+    eprintln!("Symbol map written to {}", path.display());
     Ok(())
 }
 
