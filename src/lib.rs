@@ -7,4 +7,5 @@ pub mod minify;
 pub mod parse;
 pub mod postprompt;
 pub mod relevance;
+pub mod stats;
 pub mod tokens;

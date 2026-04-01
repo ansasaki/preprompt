@@ -11,6 +11,7 @@ use preprompt::files;
 use preprompt::mapping;
 use preprompt::minify::{self, MinifyOptions};
 use preprompt::postprompt::{self, EditSet};
+use preprompt::stats::{self, PersistentStats};
 use preprompt::tokens::TokenCounter;
 
 #[derive(Parser)]
@@ -72,8 +73,8 @@ enum Commands {
         #[arg(long, default_value = "authentication cache request user")]
         query: String,
 
-        /// Byte budget for context extraction benchmarks
-        #[arg(long, default_value = "4000")]
+        /// Token budget for context extraction benchmarks
+        #[arg(long, default_value = "1000")]
         budget: usize,
     },
 
@@ -96,7 +97,18 @@ enum Commands {
         old_string: Option<String>,
     },
 
-    /// Extract relevant code context within a byte budget
+    /// Show cumulative token savings and cost estimates
+    Stats {
+        /// Model for cost estimation: haiku, sonnet, opus, opus4
+        #[arg(long)]
+        model: Option<String>,
+
+        /// Reset cumulative statistics
+        #[arg(long)]
+        reset: bool,
+    },
+
+    /// Extract relevant code context within a token budget
     Context {
         /// Source files, directories, or glob patterns
         files: Vec<String>,
@@ -105,9 +117,13 @@ enum Commands {
         #[arg(long, short)]
         query: String,
 
-        /// Maximum output size in bytes
-        #[arg(long, short, default_value = "4000")]
+        /// Maximum output size in tokens (primary budget)
+        #[arg(long, short, default_value = "1000")]
         budget: usize,
+
+        /// Maximum output size in bytes (secondary budget)
+        #[arg(long)]
+        byte_budget: Option<usize>,
 
         /// Show extraction statistics
         #[arg(long)]
@@ -124,6 +140,10 @@ enum Commands {
         /// Inject structural marker comments in output
         #[arg(long)]
         markers: bool,
+
+        /// Preview mode: show symbol table of contents instead of code
+        #[arg(long)]
+        preview: bool,
     },
 }
 
@@ -149,23 +169,28 @@ fn main() {
             map,
             old_string,
         } => run_translate_edit(&original, &minified, &map, old_string.as_deref()),
+        Commands::Stats { model, reset } => run_stats(model.as_deref(), reset),
         Commands::Bench { dir, query, budget } => run_bench(&dir, &query, budget),
         Commands::Context {
             files,
             query,
             budget,
+            byte_budget,
             stats,
             lang,
             map,
             markers,
+            preview,
         } => run_context(
             &files,
             &query,
             budget,
+            byte_budget,
             stats,
             lang.as_deref(),
             map.as_deref(),
             markers,
+            preview,
         ),
     };
 
@@ -266,102 +291,71 @@ fn run_minify(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_context(
     file_args: &[String],
     query: &str,
-    budget_bytes: usize,
+    token_budget: usize,
+    byte_budget: Option<usize>,
     stats: bool,
     lang_override: Option<&str>,
     map_path: Option<&Path>,
     markers: bool,
+    preview: bool,
 ) -> Result<(), String> {
     if file_args.is_empty() {
         return Err("at least one file is required for context extraction".to_string());
     }
 
-    // Process each file and concatenate results within the total budget
-    let mut total_output = String::new();
-    let mut all_sources = String::new();
-    let mut remaining_budget = budget_bytes;
-    let mut total_original = 0usize;
-    let mut total_symbols_included = 0usize;
-    let mut total_symbols = 0usize;
-    let mut file_maps = Vec::new();
-
-    let file_list = files::collect_paths(file_args, lang_override)?;
-
-    for (path, lang) in &file_list {
-        if remaining_budget == 0 {
-            break;
-        }
-
-        let source = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-
-        if stats {
-            all_sources.push_str(&source);
-        }
-
-        let result = budget::extract_context(&source, *lang, query, remaining_budget)?;
-
-        total_original += result.original_bytes;
-        total_symbols_included += result.symbols_included;
-        total_symbols += result.symbols_total;
-
-        if !result.output.is_empty() {
-            if !total_output.is_empty() {
-                total_output.push_str(&format!("\n// --- {} ---\n", path.display()));
-            }
-
-            let mut output_chunk = result.output.clone();
-
-            if map_path.is_some() || markers {
-                let path_str = path.display().to_string();
-                let file_map = mapping::build_file_map(&path_str, &source, &result.output, *lang)?;
-                if markers {
-                    output_chunk = mapping::inject_markers(&output_chunk, &file_map);
-                }
-                file_maps.push(file_map);
-            }
-
-            total_output.push_str(&output_chunk);
-            remaining_budget = remaining_budget.saturating_sub(result.output_bytes);
-        }
+    // Preview mode: show symbol table of contents
+    if preview {
+        let result = budget::preview_from_paths(file_args, query, lang_override)?;
+        let json = serde_json::to_string_pretty(&result)
+            .map_err(|e| format!("JSON serialization error: {e}"))?;
+        println!("{json}");
+        return Ok(());
     }
 
-    print!("{total_output}");
+    let opts = budget::ContextOptions {
+        token_budget,
+        byte_budget,
+    };
 
-    if let Some(map_path) = map_path {
-        write_symbol_map(&file_maps, map_path)?;
+    // Use context_from_paths for multi-file extraction
+    let result = budget::context_from_paths(file_args, query, &opts, lang_override, markers)?;
+
+    print!("{}", result.output);
+
+    if !result.file_maps.is_empty()
+        && let Some(map_path) = map_path
+    {
+        write_symbol_map(&result.file_maps, map_path)?;
     }
+
+    // Always record stats for cumulative tracking
+    let counter = TokenCounter::new();
+    let out_tokens = counter.count(&result.output);
+    // Approximate original tokens from bytes (exact would require re-reading all files)
+    let orig_tokens_approx = result.original_bytes / 4;
+    record_persistent_stats(orig_tokens_approx, out_tokens);
 
     if stats {
-        let counter = TokenCounter::new();
-        let orig_tokens = counter.count(&all_sources);
-        let out_tokens = counter.count(&total_output);
-        let byte_savings = if total_original > 0 {
-            (1.0 - (total_output.len() as f64 / total_original as f64)) * 100.0
-        } else {
-            0.0
-        };
-        let token_savings = if orig_tokens > 0 {
-            (1.0 - (out_tokens as f64 / orig_tokens as f64)) * 100.0
+        let byte_savings = if result.original_bytes > 0 {
+            (1.0 - (result.output_bytes as f64 / result.original_bytes as f64)) * 100.0
         } else {
             0.0
         };
         eprintln!(
             "Context: {orig}B → {out}B ({bs:.1}% bytes), \
-             {ot} → {mt} tokens ({ts:.1}% tokens), \
+             {mt} tokens, \
              {inc}/{total} symbols, {files} files",
-            orig = total_original,
-            out = total_output.len(),
+            orig = result.original_bytes,
+            out = result.output_bytes,
             bs = byte_savings,
-            ot = orig_tokens,
             mt = out_tokens,
-            ts = token_savings,
-            inc = total_symbols_included,
-            total = total_symbols,
-            files = file_list.len(),
+            inc = result.symbols_included,
+            total = result.symbols_total,
+            files = result.files_processed,
         );
     }
 
@@ -453,6 +447,53 @@ fn run_translate_edit(
     Ok(())
 }
 
+fn run_stats(model_override: Option<&str>, reset: bool) -> Result<(), String> {
+    let stats_path = PathBuf::from(".preprompt/stats.json");
+
+    if reset {
+        if stats_path.exists() {
+            fs::remove_file(&stats_path)
+                .map_err(|e| format!("failed to remove stats file: {e}"))?;
+        }
+        eprintln!("Stats reset.");
+        return Ok(());
+    }
+
+    let persistent = PersistentStats::load(&stats_path);
+    let model = stats::resolve_model(model_override);
+    let dollars = persistent.dollars_saved(&model);
+
+    eprintln!("preprompt stats");
+    eprintln!("===============");
+    eprintln!();
+    eprintln!("  Invocations:      {}", persistent.invocations);
+    eprintln!("  Original tokens:  {}", persistent.original_tokens);
+    eprintln!("  Output tokens:    {}", persistent.output_tokens);
+    eprintln!(
+        "  Tokens saved:     {} ({:.1}%)",
+        persistent.tokens_saved,
+        persistent.savings_percent()
+    );
+    eprintln!();
+    eprintln!("  Model:            {}", model);
+    eprintln!("  Est. savings:     ${:.4}", dollars);
+    if let Some(ref first) = persistent.first_seen {
+        eprintln!("  First seen:       {first}");
+    }
+    if let Some(ref last) = persistent.last_updated {
+        eprintln!("  Last updated:     {last}");
+    }
+
+    Ok(())
+}
+
+fn record_persistent_stats(original_tokens: usize, output_tokens: usize) {
+    let stats_path = PathBuf::from(".preprompt/stats.json");
+    let mut persistent = PersistentStats::load(&stats_path);
+    persistent.accumulate(original_tokens, output_tokens);
+    let _ = persistent.save(&stats_path);
+}
+
 fn write_symbol_map(file_maps: &[mapping::FileMap], path: &Path) -> Result<(), String> {
     let symbol_map = mapping::build_symbol_map(file_maps.to_vec());
     let json = serde_json::to_string_pretty(&symbol_map)
@@ -462,7 +503,7 @@ fn write_symbol_map(file_maps: &[mapping::FileMap], path: &Path) -> Result<(), S
     Ok(())
 }
 
-fn run_bench(dir: &Path, query: &str, budget_bytes: usize) -> Result<(), String> {
+fn run_bench(dir: &Path, query: &str, token_budget: usize) -> Result<(), String> {
     let dir_path = dir.to_path_buf();
     let files = files::collect_files(&[dir_path], None)?;
     if files.is_empty() {
@@ -549,7 +590,7 @@ fn run_bench(dir: &Path, query: &str, budget_bytes: usize) -> Result<(), String>
 
     // --- Context extraction benchmarks ---
     eprintln!();
-    eprintln!("Context extraction (query: \"{query}\", budget: {budget_bytes} bytes):");
+    eprintln!("Context extraction (query: \"{query}\", budget: {token_budget} tokens):");
     eprintln!(
         "{:<25} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>10} {:>8}",
         "File", "Orig B", "Out B", "B %", "Orig T", "Out T", "T %", "Symbols", "Time"
@@ -566,7 +607,11 @@ fn run_bench(dir: &Path, query: &str, budget_bytes: usize) -> Result<(), String>
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
 
         let start = Instant::now();
-        let result = budget::extract_context(&source, *lang, query, budget_bytes)?;
+        let ctx_opts = budget::ContextOptions {
+            token_budget,
+            byte_budget: None,
+        };
+        let result = budget::extract_context(&source, *lang, query, &ctx_opts)?;
         let elapsed = start.elapsed();
 
         let orig_tokens = counter.count(&source);

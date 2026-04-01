@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use rmcp::{
     ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -10,6 +12,8 @@ use preprompt::detect::Lang;
 use preprompt::mapping;
 use preprompt::minify::{self, MinifyOptions};
 use preprompt::postprompt::{self, EditSet};
+use preprompt::stats::{self, SessionStats};
+use preprompt::tokens::TokenCounter;
 
 // --- Tool parameter schemas ---
 
@@ -33,8 +37,10 @@ struct ContextParams {
     lang: String,
     #[schemars(description = "Natural language query to determine relevance")]
     query: String,
-    #[schemars(description = "Maximum output size in bytes (default: 4000)")]
+    #[schemars(description = "Maximum output size in tokens (default: 1000)")]
     budget: Option<usize>,
+    #[schemars(description = "Maximum output size in bytes (optional secondary limit)")]
+    byte_budget: Option<usize>,
     #[schemars(description = "Include symbol map in response (default: false)")]
     map: Option<bool>,
     #[schemars(description = "Inject structural marker comments (default: false)")]
@@ -49,14 +55,20 @@ struct ContextFilesParams {
     paths: Vec<String>,
     #[schemars(description = "Natural language query to determine relevance")]
     query: String,
-    #[schemars(description = "Maximum output size in bytes (default: 4000)")]
+    #[schemars(description = "Maximum output size in tokens (default: 1000)")]
     budget: Option<usize>,
+    #[schemars(description = "Maximum output size in bytes (optional secondary limit)")]
+    byte_budget: Option<usize>,
     #[schemars(description = "Override language detection (py, rs, js, ts, tsx, go)")]
     lang: Option<String>,
     #[schemars(description = "Include symbol map in response (default: false)")]
     map: Option<bool>,
     #[schemars(description = "Inject structural marker comments (default: false)")]
     markers: Option<bool>,
+    #[schemars(
+        description = "Preview mode: return symbol table of contents instead of code (default: false)"
+    )]
+    preview: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -71,18 +83,28 @@ struct ApplyEditsParams {
     dry_run: Option<bool>,
 }
 
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct StatsParams {
+    #[schemars(
+        description = "Model for cost estimation: haiku, sonnet, opus, opus4 (default: from PREPROMPT_MODEL env or sonnet)"
+    )]
+    model: Option<String>,
+}
+
 // --- MCP Server ---
 
 #[derive(Debug, Clone)]
 struct PrepromptServer {
     #[allow(dead_code)]
     tool_router: ToolRouter<Self>,
+    session_stats: Arc<SessionStats>,
 }
 
 impl PrepromptServer {
     fn new() -> Self {
         Self {
             tool_router: Self::tool_router(),
+            session_stats: Arc::new(SessionStats::new()),
         }
     }
 }
@@ -103,6 +125,12 @@ impl PrepromptServer {
             Err(e) => return format!("error: {e}"),
         };
 
+        // Track stats
+        let counter = TokenCounter::new();
+        let orig_tokens = counter.count(&params.code);
+        let out_tokens = counter.count(&result.output);
+        self.session_stats.record(orig_tokens, out_tokens, 1);
+
         let want_map = params.map.unwrap_or(false);
         let want_markers = params.markers.unwrap_or(false);
 
@@ -135,19 +163,27 @@ impl PrepromptServer {
     }
 
     #[tool(
-        description = "Extract only the code relevant to a query, within a byte budget. Uses AST-based symbol extraction with relevance scoring and dependency tracking. Set map=true to get a symbol map for use with apply_edits."
+        description = "Extract only the code relevant to a query, within a token budget. Uses AST-based symbol extraction with relevance scoring and dependency tracking. Set map=true to get a symbol map for use with apply_edits."
     )]
     fn context(&self, Parameters(params): Parameters<ContextParams>) -> String {
         let lang = match Lang::from_extension(&params.lang) {
             Some(l) => l,
             None => return format!("error: unknown language '{}'", params.lang),
         };
-        let budget_bytes = params.budget.unwrap_or(4000);
-        let result = match budget::extract_context(&params.code, lang, &params.query, budget_bytes)
-        {
+        let opts = budget::ContextOptions {
+            token_budget: params.budget.unwrap_or(1000),
+            byte_budget: params.byte_budget,
+        };
+        let result = match budget::extract_context(&params.code, lang, &params.query, &opts) {
             Ok(r) => r,
             Err(e) => return format!("error: {e}"),
         };
+
+        // Track stats
+        let counter = TokenCounter::new();
+        let orig_tokens = counter.count(&params.code);
+        let out_tokens = counter.count(&result.output);
+        self.session_stats.record(orig_tokens, out_tokens, 1);
 
         let want_map = params.map.unwrap_or(false);
         let want_markers = params.markers.unwrap_or(false);
@@ -181,23 +217,48 @@ impl PrepromptServer {
     }
 
     #[tool(
-        description = "Extract relevant code context from files on disk. Takes file paths, directories, or glob patterns and a natural language query. Returns only the code symbols relevant to the query, within a byte budget. Use this to search a codebase for context without reading all files. Set map=true to get a symbol map for use with apply_edits."
+        description = "Extract relevant code context from files on disk. Takes file paths, directories, or glob patterns and a natural language query. Returns only the code symbols relevant to the query, within a token budget. Use this to search a codebase for context without reading all files. Set map=true to get a symbol map for use with apply_edits. Set preview=true to get a symbol table of contents instead of code."
     )]
     fn context_files(&self, Parameters(params): Parameters<ContextFilesParams>) -> String {
-        let budget_bytes = params.budget.unwrap_or(4000);
         let want_map = params.map.unwrap_or(false);
         let want_markers = params.markers.unwrap_or(false);
+        let want_preview = params.preview.unwrap_or(false);
+
+        // Preview mode: return symbol table of contents
+        if want_preview {
+            let result = match budget::preview_from_paths(
+                &params.paths,
+                &params.query,
+                params.lang.as_deref(),
+            ) {
+                Ok(r) => r,
+                Err(e) => return format!("error: {e}"),
+            };
+            return serde_json::to_string_pretty(&result).unwrap_or_else(|e| format!("error: {e}"));
+        }
+
+        let opts = budget::ContextOptions {
+            token_budget: params.budget.unwrap_or(1000),
+            byte_budget: params.byte_budget,
+        };
 
         let result = match budget::context_from_paths(
             &params.paths,
             &params.query,
-            budget_bytes,
+            &opts,
             params.lang.as_deref(),
             want_markers,
         ) {
             Ok(r) => r,
             Err(e) => return format!("error: {e}"),
         };
+
+        // Track stats
+        let counter = TokenCounter::new();
+        let orig_tokens = result.original_bytes / 4; // approximate original tokens
+        let out_tokens = counter.count(&result.output);
+        self.session_stats
+            .record(orig_tokens, out_tokens, result.files_processed);
 
         if !want_map {
             return result.output;
@@ -239,12 +300,37 @@ impl PrepromptServer {
             Err(e) => format!("error: {e}"),
         }
     }
+
+    #[tool(
+        description = "Get session statistics: total tokens processed, tokens saved, and estimated cost savings. The model parameter controls pricing (haiku=$1/M, sonnet=$3/M, opus=$5/M, opus4=$15/M). Default model comes from PREPROMPT_MODEL env or 'sonnet'."
+    )]
+    fn stats(&self, Parameters(params): Parameters<StatsParams>) -> String {
+        let model = stats::resolve_model(params.model.as_deref());
+        let snap = self.session_stats.snapshot();
+
+        let resp = serde_json::json!({
+            "session": {
+                "invocations": snap.invocations,
+                "files_processed": snap.files_processed,
+                "original_tokens": snap.original_tokens,
+                "output_tokens": snap.output_tokens,
+                "tokens_saved": snap.tokens_saved,
+                "savings_percent": (snap.savings_percent() * 10.0).round() / 10.0,
+                "estimated_savings": {
+                    "model": model,
+                    "input_price_per_million": stats::input_price_per_million(&model),
+                    "dollars_saved": (snap.dollars_saved(&model) * 1000.0).round() / 1000.0,
+                },
+            },
+        });
+        serde_json::to_string_pretty(&resp).unwrap_or_else(|e| format!("error: {e}"))
+    }
 }
 
 impl ServerHandler for PrepromptServer {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions("preprompt: Token-reducing preprocessor for AI code assistant prompts. Minifies code and extracts relevant context using AST analysis. Can apply edits back to original files via symbol maps.")
+            .with_instructions("preprompt: Token-reducing preprocessor for AI code assistant prompts. Minifies code and extracts relevant context using AST analysis. Can apply edits back to original files via symbol maps. Call the 'stats' tool to see session-level token savings and cost estimates.")
     }
 }
 

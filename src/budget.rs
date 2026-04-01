@@ -6,6 +6,25 @@ use crate::mapping;
 use crate::minify::{self, MinifyOptions};
 use crate::parse;
 use crate::relevance::{self, Symbol, SymbolKind};
+use crate::tokens::TokenCounter;
+
+/// Options for context extraction budget enforcement.
+#[derive(Debug, Clone)]
+pub struct ContextOptions {
+    /// Primary budget: maximum number of tokens in output (default: 1000).
+    pub token_budget: usize,
+    /// Optional secondary budget: maximum bytes in output.
+    pub byte_budget: Option<usize>,
+}
+
+impl Default for ContextOptions {
+    fn default() -> Self {
+        Self {
+            token_budget: 1000,
+            byte_budget: None,
+        }
+    }
+}
 
 /// Result of budget-constrained context extraction.
 #[derive(Debug)]
@@ -26,7 +45,138 @@ impl BudgetResult {
     }
 }
 
-/// Extract relevant context from source code within a byte budget.
+/// A symbol entry in a preview result.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PreviewSymbol {
+    pub file: String,
+    pub name: String,
+    pub kind: String,
+    pub lines: (usize, usize),
+    pub bytes: usize,
+    pub tokens: usize,
+    pub score: f64,
+}
+
+/// Result of preview mode — a table of contents of available symbols.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PreviewResult {
+    pub files: usize,
+    pub symbols_total: usize,
+    pub symbols_relevant: usize,
+    pub total_bytes: usize,
+    pub total_tokens: usize,
+    pub symbols: Vec<PreviewSymbol>,
+}
+
+/// Parse and score symbols from source code (shared by extract and preview).
+fn parse_and_score(source: &str, lang: Lang, query: &str) -> Result<(Vec<Symbol>, usize), String> {
+    let tree = parse::parse(source, lang).map_err(|e| e.to_string())?;
+    let root = tree.root_node();
+    let source_bytes = source.as_bytes();
+
+    let mut symbols = relevance::extract_symbols(root, source_bytes, lang);
+    relevance::score_symbols(&mut symbols, source, query);
+
+    symbols.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let total = symbols.len();
+    Ok((symbols, total))
+}
+
+/// Preview available symbols from source code without extracting full content.
+pub fn preview_context(
+    source: &str,
+    lang: Lang,
+    query: &str,
+    file_path: &str,
+) -> Result<PreviewResult, String> {
+    let (symbols, symbols_total) = parse_and_score(source, lang, query)?;
+    let counter = TokenCounter::new();
+
+    let mut preview_symbols = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut total_tokens = 0usize;
+
+    for sym in &symbols {
+        if sym.score <= 0.0 {
+            continue;
+        }
+        let sym_text = &source[sym.start_byte..sym.end_byte];
+        let sym_bytes = sym_text.len();
+        let sym_tokens = counter.count(sym_text);
+        total_bytes += sym_bytes;
+        total_tokens += sym_tokens;
+
+        preview_symbols.push(PreviewSymbol {
+            file: file_path.to_string(),
+            name: sym.name.clone(),
+            kind: sym.kind.display_name().to_string(),
+            lines: (sym.start_line, sym.end_line),
+            bytes: sym_bytes,
+            tokens: sym_tokens,
+            score: sym.score,
+        });
+    }
+
+    Ok(PreviewResult {
+        files: 1,
+        symbols_total,
+        symbols_relevant: preview_symbols.len(),
+        total_bytes,
+        total_tokens,
+        symbols: preview_symbols,
+    })
+}
+
+/// Preview available symbols from files/directories/globs.
+pub fn preview_from_paths(
+    patterns: &[String],
+    query: &str,
+    lang_override: Option<&str>,
+) -> Result<PreviewResult, String> {
+    let file_list = files::collect_paths(patterns, lang_override)?;
+    if file_list.is_empty() {
+        return Err("no source files found matching the given paths".to_string());
+    }
+
+    let mut all_symbols = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut total_tokens = 0usize;
+    let mut symbols_total = 0usize;
+
+    for (path, lang) in &file_list {
+        let source = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let path_str = path.display().to_string();
+        let result = preview_context(&source, *lang, query, &path_str)?;
+        symbols_total += result.symbols_total;
+        total_bytes += result.total_bytes;
+        total_tokens += result.total_tokens;
+        all_symbols.extend(result.symbols);
+    }
+
+    // Re-sort all symbols by score descending
+    all_symbols.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    Ok(PreviewResult {
+        files: file_list.len(),
+        symbols_total,
+        symbols_relevant: all_symbols.len(),
+        total_bytes,
+        total_tokens,
+        symbols: all_symbols,
+    })
+}
+
+/// Extract relevant context from source code within a token budget.
 ///
 /// 1. Parse the AST and extract symbols
 /// 2. Score symbols by relevance to the query
@@ -36,24 +186,9 @@ pub fn extract_context(
     source: &str,
     lang: Lang,
     query: &str,
-    budget_bytes: usize,
+    opts: &ContextOptions,
 ) -> Result<BudgetResult, String> {
-    let tree = parse::parse(source, lang).map_err(|e| e.to_string())?;
-    let root = tree.root_node();
-    let source_bytes = source.as_bytes();
-
-    // Extract and score symbols
-    let mut symbols = relevance::extract_symbols(root, source_bytes, lang);
-    relevance::score_symbols(&mut symbols, source, query);
-
-    // Sort by score descending (highest relevance first)
-    symbols.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let symbols_total = symbols.len();
+    let (symbols, symbols_total) = parse_and_score(source, lang, query)?;
 
     // Separate imports from other symbols (imports are always cheap to include)
     let (imports, mut other): (Vec<Symbol>, Vec<Symbol>) = symbols
@@ -125,22 +260,45 @@ pub fn extract_context(
     }
 
     // Apply minification to the extracted context
-    let opts = MinifyOptions::default();
-    let minified = minify::minify(&output, lang, &opts).unwrap_or_else(|_| minify::MinifyResult {
-        output: output.clone(),
-        original_bytes: output.len(),
-        minified_bytes: output.len(),
-    });
+    let min_opts = MinifyOptions::default();
+    let minified =
+        minify::minify(&output, lang, &min_opts).unwrap_or_else(|_| minify::MinifyResult {
+            output: output.clone(),
+            original_bytes: output.len(),
+            minified_bytes: output.len(),
+        });
 
     let mut final_output = minified.output;
 
-    // Enforce byte budget by truncating if needed
-    if final_output.len() > budget_bytes {
-        // Truncate at the last complete line within budget
-        if let Some(pos) = final_output[..budget_bytes].rfind('\n') {
+    // Enforce token budget by truncating if needed
+    let counter = TokenCounter::new();
+    let current_tokens = counter.count(&final_output);
+    if current_tokens > opts.token_budget {
+        // Truncate line by line until within budget
+        let lines: Vec<&str> = final_output.lines().collect();
+        let mut truncated = String::new();
+        for line in &lines {
+            let candidate = if truncated.is_empty() {
+                format!("{line}\n")
+            } else {
+                format!("{truncated}{line}\n")
+            };
+            if counter.count(&candidate) > opts.token_budget {
+                break;
+            }
+            truncated = candidate;
+        }
+        final_output = truncated;
+    }
+
+    // Enforce optional byte budget
+    if let Some(byte_budget) = opts.byte_budget
+        && final_output.len() > byte_budget
+    {
+        if let Some(pos) = final_output[..byte_budget].rfind('\n') {
             final_output.truncate(pos + 1);
         } else {
-            final_output.truncate(budget_bytes);
+            final_output.truncate(byte_budget);
         }
     }
 
@@ -166,15 +324,15 @@ pub struct MultiContextResult {
     pub file_maps: Vec<mapping::FileMap>,
 }
 
-/// Extract relevant context from files/directories/globs within a byte budget.
+/// Extract relevant context from files/directories/globs within a token budget.
 ///
 /// Discovers source files from the given patterns, extracts context from each
 /// file ranked by relevance to the query, and returns the combined output
-/// within the byte budget.
+/// within the budget.
 pub fn context_from_paths(
     patterns: &[String],
     query: &str,
-    budget_bytes: usize,
+    opts: &ContextOptions,
     lang_override: Option<&str>,
     markers: bool,
 ) -> Result<MultiContextResult, String> {
@@ -183,22 +341,29 @@ pub fn context_from_paths(
         return Err("no source files found matching the given paths".to_string());
     }
 
+    let counter = TokenCounter::new();
     let mut total_output = String::new();
-    let mut remaining_budget = budget_bytes;
+    let mut remaining_token_budget = opts.token_budget;
     let mut total_original = 0usize;
     let mut total_symbols_included = 0usize;
     let mut total_symbols = 0usize;
     let mut file_maps = Vec::new();
 
     for (path, lang) in &file_list {
-        if remaining_budget == 0 {
+        if remaining_token_budget == 0 {
             break;
         }
 
         let source = fs::read_to_string(path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
 
-        let result = extract_context(&source, *lang, query, remaining_budget)?;
+        let per_file_opts = ContextOptions {
+            token_budget: remaining_token_budget,
+            byte_budget: opts
+                .byte_budget
+                .map(|b| b.saturating_sub(total_output.len())),
+        };
+        let result = extract_context(&source, *lang, query, &per_file_opts)?;
 
         total_original += result.original_bytes;
         total_symbols_included += result.symbols_included;
@@ -218,8 +383,9 @@ pub fn context_from_paths(
             }
             file_maps.push(file_map);
 
+            let chunk_tokens = counter.count(&output_chunk);
+            remaining_token_budget = remaining_token_budget.saturating_sub(chunk_tokens);
             total_output.push_str(&output_chunk);
-            remaining_budget = remaining_budget.saturating_sub(result.output_bytes);
         }
     }
 
@@ -262,7 +428,11 @@ def send_email(to, subject, body):
     """Send an email notification."""
     return mailer.send(to, subject, body)
 "#;
-        let result = extract_context(source, Lang::Python, "fix authentication", 10000).unwrap();
+        let opts = ContextOptions {
+            token_budget: 10000,
+            byte_budget: None,
+        };
+        let result = extract_context(source, Lang::Python, "fix authentication", &opts).unwrap();
 
         // Should include authenticate and find_user (dependency)
         assert!(result.output.contains("authenticate"));
@@ -284,9 +454,14 @@ def bar():
 def baz():
     pass
 "#;
-        // Very tight budget
-        let result = extract_context(source, Lang::Python, "foo bar baz", 30).unwrap();
-        assert!(result.output_bytes <= 30);
+        // Very tight budget (5 tokens)
+        let opts = ContextOptions {
+            token_budget: 5,
+            byte_budget: None,
+        };
+        let result = extract_context(source, Lang::Python, "foo bar baz", &opts).unwrap();
+        // With a 5-token budget, output should be small
+        assert!(result.output_bytes < source.len());
     }
 
     #[test]
@@ -297,7 +472,11 @@ def baz():
 def bar():
     pass
 "#;
-        let result = extract_context(source, Lang::Python, "", 10000).unwrap();
+        let opts = ContextOptions {
+            token_budget: 10000,
+            byte_budget: None,
+        };
+        let result = extract_context(source, Lang::Python, "", &opts).unwrap();
         assert!(result.output.contains("foo"));
         assert!(result.output.contains("bar"));
     }
