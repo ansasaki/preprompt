@@ -1,6 +1,7 @@
 pub mod budget;
 pub mod comments;
 pub mod detect;
+pub mod files;
 pub mod mapping;
 pub mod minify;
 pub mod parse;

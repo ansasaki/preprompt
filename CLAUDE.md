@@ -17,7 +17,7 @@ cargo clippy --all-targets --all-features --workspace -- -D clippy::all  # Lint 
 cargo run -- minify <files>           # Minify files
 cargo run -- minify --stats <files>   # Minify with before/after byte stats
 cargo run -- minify --lang py         # Pipe mode with explicit language
-cargo run -- context --query "..." --budget N <files/dirs>  # Extract relevant context
+cargo run -- context --query "..." --budget N <files/dirs/globs>  # Extract relevant context
 cargo run -- minify --map map.json <files>      # Minify and write symbol map
 cargo run -- minify --markers <files>           # Minify with structural markers
 cargo run -- apply --map map.json --edits edits.json         # Apply edits using symbol map
@@ -45,7 +45,8 @@ Three pipelines:
 - `tokens.rs` — Token counting using tiktoken's o200k_base encoding (closest approximation to Claude's tokenizer). Used for reporting token-level savings in `--stats` and `bench`.
 - `mapping.rs` — Symbol map: pairs original and minified positions for each symbol by extracting symbols from both versions and matching by name+kind. Supports structural marker injection (`// @preprompt file:symbol Lstart-end`).
 - `postprompt.rs` — Edit application using symbol maps. Supports replace, insert_before, insert_after, and delete actions. Falls back to AST-based symbol lookup when map lookup fails.
-- `main.rs` — CLI using clap with `minify`, `context`, `bench`, and `apply` subcommands. Supports `--map` and `--markers` flags, directory scanning with auto-skip of non-source dirs.
+- `files.rs` — File collection with glob pattern support. Recursively expands directories, skips hidden/non-source dirs, deduplicates results. Used by both CLI and MCP server.
+- `main.rs` — CLI using clap with `minify`, `context`, `bench`, `apply`, and `translate-edit` subcommands. Supports `--map` and `--markers` flags, glob patterns, directory scanning with auto-skip of non-source dirs.
 
 ## Key Design Decisions
 

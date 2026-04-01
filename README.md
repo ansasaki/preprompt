@@ -89,6 +89,9 @@ preprompt minify src/auth.rs
 # Minify multiple files
 preprompt minify src/auth.rs src/middleware.rs
 
+# Use glob patterns
+preprompt minify "src/**/*.py"
+
 # Show before/after byte and token statistics
 preprompt minify --stats src/*.py
 
@@ -103,6 +106,9 @@ Extract only the code relevant to a query, within a byte budget:
 ```bash
 # Extract context matching a query (default budget: 4000 bytes)
 preprompt context --query "fix the auth bug" src/
+
+# Use glob patterns
+preprompt context --query "authentication" "src/**/*.py" "lib/**/*.py"
 
 # Set a custom byte budget
 preprompt context --query "authentication" --budget 2000 src/
@@ -313,9 +319,22 @@ Available tools:
 |---|---|---|
 | `minify` | Minify source code with AST-aware comment processing | `code`, `lang`, optional `map`, `markers` |
 | `context` | Extract relevant code context for a query within a budget | `code`, `lang`, `query`, optional `budget`, `map`, `markers` |
+| `context_files` | Search files on disk for relevant code context | `paths` (files/dirs/globs), `query`, optional `budget`, `lang`, `map`, `markers` |
 | `apply_edits` | Apply edits to original files using a symbol map | `symbol_map`, `edits`, optional `dry_run` |
 
-When `map=true`, the `minify` and `context` tools return a JSON object with both the `output` and the `symbol_map`, which can then be passed to `apply_edits`.
+When `map=true`, the `minify`, `context`, and `context_files` tools return a JSON object with both the `output` and the `symbol_map`, which can then be passed to `apply_edits`.
+
+The `context_files` tool is the most useful for discovery — Claude can search a codebase for relevant symbols without reading all files first:
+
+```json
+{
+  "paths": ["src/", "lib/**/*.py"],
+  "query": "authentication and session management",
+  "budget": 4000,
+  "map": true,
+  "markers": true
+}
+```
 
 ### As Claude Code hooks (automatic round-trip)
 
