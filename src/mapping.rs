@@ -148,6 +148,14 @@ pub fn build_symbol_map(file_maps: Vec<FileMap>) -> SymbolMap {
     }
 }
 
+/// Find the symbol whose minified byte range contains the given offset.
+pub fn find_symbol_at_offset(file_map: &FileMap, offset: usize) -> Option<&SymbolMapping> {
+    file_map
+        .symbols
+        .iter()
+        .find(|s| s.minified_bytes.0 <= offset && offset < s.minified_bytes.1)
+}
+
 /// Look up a symbol in the map by file path and symbol name.
 /// Returns the SymbolMapping if found.
 pub fn lookup_symbol<'a>(

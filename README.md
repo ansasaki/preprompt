@@ -317,9 +317,26 @@ Available tools:
 
 When `map=true`, the `minify` and `context` tools return a JSON object with both the `output` and the `symbol_map`, which can then be passed to `apply_edits`.
 
-### As a Claude Code hook
+### As Claude Code hooks (automatic round-trip)
 
-You can also run preprompt automatically on file reads by configuring a hook in `.claude/settings.json`:
+preprompt ships hook scripts that make the entire minify → edit → apply cycle **automatic**. Claude reads minified code (saving tokens), and when it edits, the changes are transparently applied to the original files.
+
+#### How it works
+
+1. **Read hook**: When Claude reads a source file, the hook minifies it, caches the symbol map, and redirects Claude to read the minified version.
+2. **Edit hook**: When Claude edits a minified file, the hook translates the edit back to the original file coordinates. Code lines match directly (~90% of cases); compressed comments are translated via the symbol map. If translation fails, Claude is told to use the MCP `apply_edits` tool instead.
+
+#### Installation
+
+1. Copy the hook scripts to your project (or reference them from the preprompt installation):
+
+```bash
+# From the preprompt repo
+cp hooks/preprompt-read-hook.sh hooks/preprompt-edit-hook.sh /path/to/your/project/.claude/hooks/
+chmod +x /path/to/your/project/.claude/hooks/preprompt-*.sh
+```
+
+2. Configure hooks in `.claude/settings.json` (project or user level):
 
 ```json
 {
@@ -327,12 +344,62 @@ You can also run preprompt automatically on file reads by configuring a hook in 
     "PreToolUse": [
       {
         "matcher": "Read",
-        "command": "preprompt minify \"$TOOL_INPUT_FILE_PATH\" 2>/dev/null || cat \"$TOOL_INPUT_FILE_PATH\""
+        "command": "/path/to/hooks/preprompt-read-hook.sh"
+      },
+      {
+        "matcher": "Edit",
+        "command": "/path/to/hooks/preprompt-edit-hook.sh"
       }
     ]
   }
 }
 ```
+
+#### Cache management
+
+The hooks cache minified files and symbol maps in `.preprompt/cache/` under the project directory. Cache entries are automatically invalidated when the original file is modified (mtime comparison).
+
+To clear the cache manually:
+
+```bash
+rm -rf .preprompt/cache/
+```
+
+Add `.preprompt/` to your `.gitignore`.
+
+#### Translating edits
+
+When Claude's edit includes text from the minified version (e.g., a compressed docstring), the Edit hook uses `preprompt translate-edit` to map it back:
+
+```bash
+# Translate an old_string from minified to original coordinates
+preprompt translate-edit \
+    --original src/auth.py \
+    --minified .preprompt/cache/files/abc123.min \
+    --map .preprompt/cache/files/abc123.map.json \
+    --old-string "# Auth user via username/password. Returns User|None."
+
+# Or pipe old_string via stdin
+echo "# Auth user via username/password." | preprompt translate-edit \
+    --original src/auth.py \
+    --minified .preprompt/cache/files/abc123.min \
+    --map .preprompt/cache/files/abc123.map.json
+```
+
+Output (JSON):
+```json
+{"old_string": "    \"\"\"\n    Authenticate a user by their username and password.\n    ...\n    \"\"\""}
+```
+
+#### Fallback behavior
+
+If the Edit hook cannot translate an `old_string` (e.g., it spans multiple symbols), it blocks the edit and tells Claude to either:
+- Re-read the original file and retry the edit
+- Use the preprompt MCP `apply_edits` tool with symbol-level targeting
+
+#### Requirements
+
+The hook scripts require `jq` for JSON processing. Install it with your system package manager (e.g., `apt install jq`, `brew install jq`, `dnf install jq`).
 
 ## Building from source
 

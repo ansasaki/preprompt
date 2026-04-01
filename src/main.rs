@@ -76,6 +76,25 @@ enum Commands {
         budget: usize,
     },
 
+    /// Translate an edit's old_string from minified to original file coordinates
+    TranslateEdit {
+        /// Path to the original file
+        #[arg(long)]
+        original: PathBuf,
+
+        /// Path to the minified file
+        #[arg(long)]
+        minified: PathBuf,
+
+        /// Path to the symbol map JSON for this file
+        #[arg(long)]
+        map: PathBuf,
+
+        /// The old_string to translate (reads from stdin if not given)
+        #[arg(long)]
+        old_string: Option<String>,
+    },
+
     /// Extract relevant code context within a byte budget
     Context {
         /// Source files or directories to extract context from
@@ -123,6 +142,12 @@ fn main() {
             map,
             markers,
         } => run_minify(&files, stats, lang.as_deref(), map.as_deref(), markers),
+        Commands::TranslateEdit {
+            original,
+            minified,
+            map,
+            old_string,
+        } => run_translate_edit(&original, &minified, &map, old_string.as_deref()),
         Commands::Bench { dir, query, budget } => run_bench(&dir, &query, budget),
         Commands::Context {
             files,
@@ -202,8 +227,14 @@ fn run_minify(
                 Some(ext) => {
                     Lang::from_extension(ext).ok_or_else(|| format!("unknown language: {ext}"))?
                 }
-                None => Lang::from_path(path)
-                    .ok_or_else(|| format!("cannot detect language for {}", path.display()))?,
+                None => match Lang::from_path(path) {
+                    Some(l) => l,
+                    None => {
+                        // Unrecognized language: pass through verbatim
+                        print!("{source}");
+                        continue;
+                    }
+                },
             };
 
             let result = minify::minify(&source, lang, &opts)?;
@@ -428,6 +459,57 @@ fn run_apply(map_path: &Path, edits_path: Option<&Path>, dry_run: bool) -> Resul
     for (idx, err) in &result.edits_failed {
         eprintln!("  edit #{}: {}", idx, err);
     }
+
+    Ok(())
+}
+
+fn run_translate_edit(
+    original_path: &Path,
+    minified_path: &Path,
+    map_path: &Path,
+    old_string_arg: Option<&str>,
+) -> Result<(), String> {
+    let original_source = fs::read_to_string(original_path)
+        .map_err(|e| format!("failed to read {}: {e}", original_path.display()))?;
+    let minified_source = fs::read_to_string(minified_path)
+        .map_err(|e| format!("failed to read {}: {e}", minified_path.display()))?;
+
+    let map_json = fs::read_to_string(map_path)
+        .map_err(|e| format!("failed to read map {}: {e}", map_path.display()))?;
+    let map: mapping::SymbolMap =
+        serde_json::from_str(&map_json).map_err(|e| format!("failed to parse map: {e}"))?;
+
+    let old_string = match old_string_arg {
+        Some(s) => s.to_string(),
+        None => {
+            let mut buf = String::new();
+            io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| format!("failed to read old_string from stdin: {e}"))?;
+            buf
+        }
+    };
+
+    // Find the file map entry for the original file
+    let original_path_str = original_path.display().to_string();
+    let file_map = map
+        .files
+        .iter()
+        .find(|f| f.path == original_path_str)
+        .ok_or_else(|| format!("file '{}' not found in symbol map", original_path_str))?;
+
+    let translated = postprompt::translate_old_string(
+        &old_string,
+        &original_source,
+        &minified_source,
+        file_map,
+    )?;
+
+    let output = serde_json::json!({ "old_string": translated });
+    println!(
+        "{}",
+        serde_json::to_string(&output).map_err(|e| format!("JSON serialization error: {e}"))?
+    );
 
     Ok(())
 }
