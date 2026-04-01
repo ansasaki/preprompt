@@ -4,7 +4,7 @@ use rmcp::{
     ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{ServerCapabilities, ServerInfo},
-    schemars, tool, tool_router, transport,
+    schemars, tool, tool_handler, tool_router, transport,
 };
 
 use preprompt::budget;
@@ -327,6 +327,7 @@ impl PrepromptServer {
     }
 }
 
+#[tool_handler]
 impl ServerHandler for PrepromptServer {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())

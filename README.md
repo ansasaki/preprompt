@@ -374,17 +374,34 @@ TOTAL                        27.0K    18.9K    30.2%     6527     4707    27.9%
 
 preprompt ships a standalone MCP server binary (`preprompt-mcp`) that exposes three tools over JSON-RPC/stdio.
 
-Add to your Claude Code MCP settings (`~/.claude/settings.json` or project `.claude/settings.json`):
+First, install the binary so it's in your PATH:
 
-```json
-{
-  "mcpServers": {
-    "preprompt": {
-      "command": "preprompt-mcp",
-      "env": { "PREPROMPT_MODEL": "sonnet" }
-    }
-  }
-}
+```bash
+cargo install --path .
+```
+
+Then register the MCP server with Claude Code using the CLI:
+
+```bash
+# Register for all projects (user scope)
+claude mcp add -s user -e PREPROMPT_MODEL=sonnet -- preprompt preprompt-mcp
+
+# Or register for the current project only (local scope)
+claude mcp add -e PREPROMPT_MODEL=sonnet -- preprompt preprompt-mcp
+
+# Without environment variables
+claude mcp add -s user -- preprompt preprompt-mcp
+```
+
+Note: the `--` before the server name is required when using `-e`, as the `-e` flag is variadic.
+
+After adding, restart Claude Code. Verify with `/mcp` — you should see `preprompt` listed.
+
+To manage the MCP server:
+```bash
+claude mcp list              # List registered MCP servers
+claude mcp get preprompt     # Show preprompt config
+claude mcp remove preprompt  # Remove
 ```
 
 The `PREPROMPT_MODEL` environment variable sets the model for cost estimation in the `stats` tool. Supported values: `haiku`, `sonnet` (default), `opus`, `opus4`.
@@ -456,15 +473,16 @@ preprompt ships hook scripts that make the entire minify → edit → apply cycl
 
 #### Installation
 
-1. Copy the hook scripts to your project (or reference them from the preprompt installation):
+1. Copy the hook scripts to your project:
 
 ```bash
-# From the preprompt repo
+# From the preprompt repo, copy hooks to your target project
+mkdir -p /path/to/your/project/.claude/hooks
 cp hooks/preprompt-read-hook.sh hooks/preprompt-edit-hook.sh /path/to/your/project/.claude/hooks/
 chmod +x /path/to/your/project/.claude/hooks/preprompt-*.sh
 ```
 
-2. Configure hooks in `.claude/settings.json` (project or user level):
+2. Configure hooks in the project's `.claude/settings.local.json` (or `.claude/settings.json`). Use **absolute paths** to the hook scripts:
 
 ```json
 {
@@ -472,11 +490,21 @@ chmod +x /path/to/your/project/.claude/hooks/preprompt-*.sh
     "PreToolUse": [
       {
         "matcher": "Read",
-        "command": "/path/to/hooks/preprompt-read-hook.sh"
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/your/project/.claude/hooks/preprompt-read-hook.sh"
+          }
+        ]
       },
       {
         "matcher": "Edit",
-        "command": "/path/to/hooks/preprompt-edit-hook.sh"
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/your/project/.claude/hooks/preprompt-edit-hook.sh"
+          }
+        ]
       }
     ]
   }
