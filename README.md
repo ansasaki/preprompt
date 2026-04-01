@@ -1,10 +1,12 @@
 # preprompt
 
-A token-reducing preprocessor for AI code assistant prompts. Uses tree-sitter AST parsing to intelligently compress code context while preserving semantic meaning.
+A token-reducing preprocessor for AI code assistant prompts. Uses tree-sitter AST parsing to intelligently compress code context while preserving semantic meaning — and a reverse-mapping system to apply edits back to original files.
 
 ## Why
 
 Code assistant tools charge per token. The largest cost driver is code context — full files sent when only a few functions matter, verbose docstrings, license headers, and redundant comments. preprompt strips the noise and keeps the signal.
+
+But there's a catch: if the AI sees minified code, its edits reference the minified version, not the original files. preprompt solves this with **symbol maps** — a mapping from minified positions back to original file locations — and an `apply` subcommand that uses the map to apply edits to the original source.
 
 ## What it does
 
@@ -18,7 +20,7 @@ Code assistant tools charge per token. The largest cost driver is code context �
 | Code and string literals | Fully preserved |
 | Consecutive blank lines | Collapsed |
 
-Typical savings: **35-45% byte reduction** on real-world code.
+Typical savings: **30-40% byte reduction** (minify), **45-50% token reduction** (context extraction).
 
 ### Example
 
@@ -76,46 +78,222 @@ cargo install --path .
 
 ## Usage
 
+### Minify
+
+Minify source files with AST-aware comment processing:
+
 ```bash
-# Minify files
+# Minify a single file (output to stdout)
+preprompt minify src/auth.rs
+
+# Minify multiple files
 preprompt minify src/auth.rs src/middleware.rs
 
-# Show before/after stats
+# Show before/after byte and token statistics
 preprompt minify --stats src/*.py
 
-# Pipe mode (--lang required)
+# Pipe mode (--lang required when reading from stdin)
 cat file.go | preprompt minify --lang go
-
-# Extract relevant context for a query within a byte budget
-preprompt context --query "fix the auth bug" --budget 4000 src/
-
-# Context extraction with stats
-preprompt context --query "authentication" --budget 2000 --stats src/
-
-# Run benchmarks on fixture files
-preprompt bench
-
-# Benchmark with custom query and budget
-preprompt bench --query "authentication" --budget 2000
 ```
 
 ### Context extraction
 
-The `context` subcommand extracts only the code relevant to your query, within a byte budget:
+Extract only the code relevant to a query, within a byte budget:
 
+```bash
+# Extract context matching a query (default budget: 4000 bytes)
+preprompt context --query "fix the auth bug" src/
+
+# Set a custom byte budget
+preprompt context --query "authentication" --budget 2000 src/
+
+# Show extraction statistics (bytes, tokens, symbols included)
+preprompt context --query "authentication" --budget 2000 --stats src/
+```
+
+How it works:
 1. Parses all source files and extracts top-level symbols (functions, classes, structs, etc.)
 2. Scores each symbol by relevance to your query using keyword + stem matching
 3. Includes symbols ranked by score until the byte budget is reached
 4. Automatically includes dependencies of relevant symbols
 5. Applies minification to the output
 
-This is the highest-impact feature — it can reduce a large codebase to just the relevant context, achieving **90%+ savings**.
+This is the highest-impact feature — it can reduce a large codebase to just the relevant context, achieving **45-50% token savings**.
+
+### Symbol maps and structural markers
+
+When minifying or extracting context, you can generate a **symbol map** — a JSON sidecar that tracks where each symbol (function, class, struct, etc.) exists in both the original and minified code. You can also inject **structural markers** into the output so the AI knows exactly which original file and line range each symbol came from.
+
+```bash
+# Minify and write a symbol map
+preprompt minify --map symbol-map.json src/auth.py
+
+# Minify with structural markers in the output
+preprompt minify --markers src/auth.py
+
+# Both: markers in output + map written to file
+preprompt minify --map symbol-map.json --markers src/auth.py
+
+# Context extraction with map and markers
+preprompt context --query "authentication" --map symbol-map.json --markers src/
+```
+
+With `--markers`, each symbol gets an annotation comment:
+
+```python
+// @preprompt src/auth.py:authenticate_user L42-68
+def authenticate_user(username, password):
+    # Auth user via username/password. Returns User|None. Raises DatabaseError.
+    user = db.find_user(username)
+    ...
+
+// @preprompt src/auth.py:send_email L70-75
+def send_email(to, subject, body):
+    return mailer.send(to, subject, body)
+```
+
+The symbol map JSON looks like:
+
+```json
+{
+  "version": 1,
+  "files": [
+    {
+      "path": "src/auth.py",
+      "original_bytes": 7812,
+      "minified_bytes": 5189,
+      "symbols": [
+        {
+          "name": "authenticate_user",
+          "kind": "function",
+          "original_lines": [42, 68],
+          "original_bytes": [1205, 1847],
+          "minified_lines": [28, 35],
+          "minified_bytes": [803, 1102]
+        }
+      ]
+    }
+  ]
+}
+```
+
+### Applying edits back to original files
+
+The `apply` subcommand uses a symbol map to apply edits to the original source files. This closes the loop: minify code for the AI, get edits back, apply them to the original unmodified files.
+
+```bash
+# Apply edits using a symbol map
+preprompt apply --map symbol-map.json --edits edits.json
+
+# Preview what would change without writing files
+preprompt apply --map symbol-map.json --edits edits.json --dry-run
+
+# Read edits from stdin
+cat edits.json | preprompt apply --map symbol-map.json
+```
+
+The edits JSON format supports four actions:
+
+```json
+{
+  "edits": [
+    {
+      "file": "src/auth.py",
+      "symbol": "authenticate_user",
+      "action": "replace",
+      "content": "def authenticate_user(username, password):\n    user = db.find_user(username)\n    if not verify_password(password, user.hash):\n        raise AuthError('invalid credentials')\n    return user\n"
+    },
+    {
+      "file": "src/auth.py",
+      "symbol": "authenticate_user",
+      "action": "insert_after",
+      "content": "\ndef verify_password(password, hash):\n    return bcrypt.verify(password, hash)\n"
+    },
+    {
+      "file": "src/auth.py",
+      "symbol": "send_email",
+      "action": "delete",
+      "content": ""
+    }
+  ]
+}
+```
+
+| Action | Description |
+|---|---|
+| `replace` | Replace the entire symbol with `content` |
+| `insert_before` | Insert `content` before the symbol |
+| `insert_after` | Insert `content` after the symbol |
+| `delete` | Remove the symbol entirely |
+
+#### Full round-trip example
+
+```bash
+# 1. Minify code and generate a symbol map
+preprompt minify --map map.json --markers src/auth.py > minified.py
+
+# 2. Send minified.py to your AI assistant (it sees markers like
+#    "// @preprompt src/auth.py:authenticate_user L42-68")
+
+# 3. The AI produces edits referencing symbols by name.
+#    Save the edits as JSON:
+cat > edits.json << 'EOF'
+{
+  "edits": [
+    {
+      "file": "src/auth.py",
+      "symbol": "authenticate_user",
+      "action": "replace",
+      "content": "def authenticate_user(username, password):\n    user = db.find_user(username)\n    if not verify_password(password, user.hash):\n        raise AuthError('invalid credentials')\n    return user\n"
+    }
+  ]
+}
+EOF
+
+# 4. Preview the edits (dry run)
+preprompt apply --map map.json --edits edits.json --dry-run
+
+# 5. Apply the edits to the original file
+preprompt apply --map map.json --edits edits.json
+```
+
+### Benchmarking
+
+Measure reduction percentages and processing time across fixture files:
+
+```bash
+# Run benchmarks on built-in fixtures
+preprompt bench
+
+# Benchmark a custom directory
+preprompt bench --dir path/to/code/
+
+# Custom query and budget for context extraction benchmarks
+preprompt bench --query "authentication" --budget 2000
+```
+
+Sample output:
+
+```
+preprompt benchmark
+===================
+
+Minify:
+File                        Orig B    Min B      B %   Orig T    Min T      T %     Time
+-----------------------------------------------------------------------------------------
+sample.py                     7.6K     5.1K    33.6%     1581     1093    30.9%    2.0ms
+sample.rs                     7.6K     5.3K    30.4%     1855     1294    30.2%    2.9ms
+sample.ts                     7.3K     5.8K    20.3%     1852     1470    20.6%    3.1ms
+sample.go                     4.6K     2.7K    40.1%     1239      850    31.4%    2.0ms
+-----------------------------------------------------------------------------------------
+TOTAL                        27.0K    18.9K    30.2%     6527     4707    27.9%
+```
 
 ## Claude Code integration
 
 ### As an MCP server
 
-preprompt ships a standalone MCP server binary (`preprompt-mcp`) that exposes `minify` and `context` as tools over JSON-RPC/stdio.
+preprompt ships a standalone MCP server binary (`preprompt-mcp`) that exposes three tools over JSON-RPC/stdio.
 
 Add to your Claude Code MCP settings (`~/.claude/settings.json` or project `.claude/settings.json`):
 
@@ -129,9 +307,15 @@ Add to your Claude Code MCP settings (`~/.claude/settings.json` or project `.cla
 }
 ```
 
-Claude Code will then have access to two tools:
-- **minify** — Minify source code with AST-aware comment processing
-- **context** — Extract relevant code context for a query within a byte budget
+Available tools:
+
+| Tool | Description | Key parameters |
+|---|---|---|
+| `minify` | Minify source code with AST-aware comment processing | `code`, `lang`, optional `map`, `markers` |
+| `context` | Extract relevant code context for a query within a budget | `code`, `lang`, `query`, optional `budget`, `map`, `markers` |
+| `apply_edits` | Apply edits to original files using a symbol map | `symbol_map`, `edits`, optional `dry_run` |
+
+When `map=true`, the `minify` and `context` tools return a JSON object with both the `output` and the `symbol_map`, which can then be passed to `apply_edits`.
 
 ### As a Claude Code hook
 
@@ -155,7 +339,7 @@ You can also run preprompt automatically on file reads by configuring a hook in 
 ```bash
 cargo build --release
 cargo test
-cargo clippy
+cargo clippy --all-targets --all-features --workspace -- -D clippy::all
 ```
 
 ## License
