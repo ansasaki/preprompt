@@ -1,4 +1,8 @@
+use std::fs;
+
 use crate::detect::Lang;
+use crate::files;
+use crate::mapping;
 use crate::minify::{self, MinifyOptions};
 use crate::parse;
 use crate::relevance::{self, Symbol, SymbolKind};
@@ -147,6 +151,87 @@ pub fn extract_context(
         output_bytes,
         symbols_included: included_ranges.len(),
         symbols_total,
+    })
+}
+
+/// Result of multi-file context extraction.
+#[derive(Debug)]
+pub struct MultiContextResult {
+    pub output: String,
+    pub original_bytes: usize,
+    pub output_bytes: usize,
+    pub symbols_included: usize,
+    pub symbols_total: usize,
+    pub files_processed: usize,
+    pub file_maps: Vec<mapping::FileMap>,
+}
+
+/// Extract relevant context from files/directories/globs within a byte budget.
+///
+/// Discovers source files from the given patterns, extracts context from each
+/// file ranked by relevance to the query, and returns the combined output
+/// within the byte budget.
+pub fn context_from_paths(
+    patterns: &[String],
+    query: &str,
+    budget_bytes: usize,
+    lang_override: Option<&str>,
+    markers: bool,
+) -> Result<MultiContextResult, String> {
+    let file_list = files::collect_paths(patterns, lang_override)?;
+    if file_list.is_empty() {
+        return Err("no source files found matching the given paths".to_string());
+    }
+
+    let mut total_output = String::new();
+    let mut remaining_budget = budget_bytes;
+    let mut total_original = 0usize;
+    let mut total_symbols_included = 0usize;
+    let mut total_symbols = 0usize;
+    let mut file_maps = Vec::new();
+
+    for (path, lang) in &file_list {
+        if remaining_budget == 0 {
+            break;
+        }
+
+        let source = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+
+        let result = extract_context(&source, *lang, query, remaining_budget)?;
+
+        total_original += result.original_bytes;
+        total_symbols_included += result.symbols_included;
+        total_symbols += result.symbols_total;
+
+        if !result.output.is_empty() {
+            if !total_output.is_empty() {
+                total_output.push_str(&format!("\n// --- {} ---\n", path.display()));
+            }
+
+            let mut output_chunk = result.output.clone();
+
+            let path_str = path.display().to_string();
+            let file_map = mapping::build_file_map(&path_str, &source, &result.output, *lang)?;
+            if markers {
+                output_chunk = mapping::inject_markers(&output_chunk, &file_map);
+            }
+            file_maps.push(file_map);
+
+            total_output.push_str(&output_chunk);
+            remaining_budget = remaining_budget.saturating_sub(result.output_bytes);
+        }
+    }
+
+    let output_bytes = total_output.len();
+    Ok(MultiContextResult {
+        output: total_output,
+        original_bytes: total_original,
+        output_bytes,
+        symbols_included: total_symbols_included,
+        symbols_total: total_symbols,
+        files_processed: file_list.len(),
+        file_maps,
     })
 }
 

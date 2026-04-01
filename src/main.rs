@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 
 use preprompt::budget;
 use preprompt::detect::Lang;
+use preprompt::files;
 use preprompt::mapping;
 use preprompt::minify::{self, MinifyOptions};
 use preprompt::postprompt::{self, EditSet};
@@ -41,8 +42,8 @@ enum Commands {
 
     /// Minify source code files using AST-aware comment processing
     Minify {
-        /// Source files to minify. If none given, reads from stdin.
-        files: Vec<PathBuf>,
+        /// Source files, directories, or glob patterns. If none given, reads from stdin.
+        files: Vec<String>,
 
         /// Show before/after token statistics
         #[arg(long)]
@@ -97,8 +98,8 @@ enum Commands {
 
     /// Extract relevant code context within a byte budget
     Context {
-        /// Source files or directories to extract context from
-        files: Vec<PathBuf>,
+        /// Source files, directories, or glob patterns
+        files: Vec<String>,
 
         /// Natural language query to determine relevance
         #[arg(long, short)]
@@ -175,7 +176,7 @@ fn main() {
 }
 
 fn run_minify(
-    files: &[PathBuf],
+    file_args: &[String],
     stats: bool,
     lang_override: Option<&str>,
     map_path: Option<&Path>,
@@ -189,7 +190,7 @@ fn run_minify(
     };
     let mut file_maps = Vec::new();
 
-    if files.is_empty() {
+    if file_args.is_empty() {
         let mut source = String::new();
         io::stdin()
             .read_to_string(&mut source)
@@ -219,7 +220,8 @@ fn run_minify(
             print_minify_stats("<stdin>", &source, &result, counter);
         }
     } else {
-        for path in files {
+        let expanded = files::expand_globs(file_args)?;
+        for path in &expanded {
             let source = fs::read_to_string(path)
                 .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
 
@@ -265,7 +267,7 @@ fn run_minify(
 }
 
 fn run_context(
-    files: &[PathBuf],
+    file_args: &[String],
     query: &str,
     budget_bytes: usize,
     stats: bool,
@@ -273,7 +275,7 @@ fn run_context(
     map_path: Option<&Path>,
     markers: bool,
 ) -> Result<(), String> {
-    if files.is_empty() {
+    if file_args.is_empty() {
         return Err("at least one file is required for context extraction".to_string());
     }
 
@@ -286,7 +288,7 @@ fn run_context(
     let mut total_symbols = 0usize;
     let mut file_maps = Vec::new();
 
-    let file_list = collect_files(files, lang_override)?;
+    let file_list = files::collect_paths(file_args, lang_override)?;
 
     for (path, lang) in &file_list {
         if remaining_budget == 0 {
@@ -361,69 +363,6 @@ fn run_context(
             total = total_symbols,
             files = file_list.len(),
         );
-    }
-
-    Ok(())
-}
-
-/// Collect files from paths, expanding directories recursively.
-fn collect_files(
-    paths: &[PathBuf],
-    lang_override: Option<&str>,
-) -> Result<Vec<(PathBuf, Lang)>, String> {
-    let mut files = Vec::new();
-
-    for path in paths {
-        if path.is_dir() {
-            collect_dir(path, lang_override, &mut files)?;
-        } else {
-            let lang = match lang_override {
-                Some(ext) => {
-                    Lang::from_extension(ext).ok_or_else(|| format!("unknown language: {ext}"))?
-                }
-                None => Lang::from_path(path)
-                    .ok_or_else(|| format!("cannot detect language for {}", path.display()))?,
-            };
-            files.push((path.clone(), lang));
-        }
-    }
-
-    Ok(files)
-}
-
-fn collect_dir(
-    dir: &PathBuf,
-    lang_override: Option<&str>,
-    files: &mut Vec<(PathBuf, Lang)>,
-) -> Result<(), String> {
-    let entries = fs::read_dir(dir)
-        .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
-
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("directory entry error: {e}"))?;
-        let path = entry.path();
-
-        if path.is_dir() {
-            // Skip hidden directories and common non-source dirs
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name.starts_with('.')
-                || matches!(
-                    name,
-                    "node_modules" | "target" | "vendor" | "__pycache__" | "dist" | "build"
-                )
-            {
-                continue;
-            }
-            collect_dir(&path, lang_override, files)?;
-        } else {
-            let lang = match lang_override {
-                Some(ext) => Lang::from_extension(ext),
-                None => Lang::from_path(&path),
-            };
-            if let Some(lang) = lang {
-                files.push((path, lang));
-            }
-        }
     }
 
     Ok(())
@@ -525,7 +464,7 @@ fn write_symbol_map(file_maps: &[mapping::FileMap], path: &Path) -> Result<(), S
 
 fn run_bench(dir: &Path, query: &str, budget_bytes: usize) -> Result<(), String> {
     let dir_path = dir.to_path_buf();
-    let files = collect_files(&[dir_path], None)?;
+    let files = files::collect_files(&[dir_path], None)?;
     if files.is_empty() {
         return Err(format!("no source files found in {}", dir.display()));
     }

@@ -42,6 +42,24 @@ struct ContextParams {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct ContextFilesParams {
+    #[schemars(
+        description = "File paths, directories, or glob patterns (e.g., [\"src/\", \"lib/**/*.py\"])"
+    )]
+    paths: Vec<String>,
+    #[schemars(description = "Natural language query to determine relevance")]
+    query: String,
+    #[schemars(description = "Maximum output size in bytes (default: 4000)")]
+    budget: Option<usize>,
+    #[schemars(description = "Override language detection (py, rs, js, ts, tsx, go)")]
+    lang: Option<String>,
+    #[schemars(description = "Include symbol map in response (default: false)")]
+    map: Option<bool>,
+    #[schemars(description = "Inject structural marker comments (default: false)")]
+    markers: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct ApplyEditsParams {
     #[schemars(description = "Symbol map JSON (from minify/context with map=true)")]
     symbol_map: String,
@@ -160,6 +178,37 @@ impl PrepromptServer {
         } else {
             output
         }
+    }
+
+    #[tool(
+        description = "Extract relevant code context from files on disk. Takes file paths, directories, or glob patterns and a natural language query. Returns only the code symbols relevant to the query, within a byte budget. Use this to search a codebase for context without reading all files. Set map=true to get a symbol map for use with apply_edits."
+    )]
+    fn context_files(&self, Parameters(params): Parameters<ContextFilesParams>) -> String {
+        let budget_bytes = params.budget.unwrap_or(4000);
+        let want_map = params.map.unwrap_or(false);
+        let want_markers = params.markers.unwrap_or(false);
+
+        let result = match budget::context_from_paths(
+            &params.paths,
+            &params.query,
+            budget_bytes,
+            params.lang.as_deref(),
+            want_markers,
+        ) {
+            Ok(r) => r,
+            Err(e) => return format!("error: {e}"),
+        };
+
+        if !want_map {
+            return result.output;
+        }
+
+        let symbol_map = mapping::build_symbol_map(result.file_maps);
+        let resp = serde_json::json!({
+            "output": result.output,
+            "symbol_map": symbol_map,
+        });
+        serde_json::to_string(&resp).unwrap_or_else(|e| format!("error: {e}"))
     }
 
     #[tool(
