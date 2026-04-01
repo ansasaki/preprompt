@@ -208,12 +208,10 @@ fn run_minify(
     markers: bool,
 ) -> Result<(), String> {
     let opts = MinifyOptions::default();
-    let counter = if stats {
-        Some(TokenCounter::new())
-    } else {
-        None
-    };
+    let counter = TokenCounter::new();
     let mut file_maps = Vec::new();
+    let mut total_orig_tokens = 0usize;
+    let mut total_out_tokens = 0usize;
 
     if file_args.is_empty() {
         let mut source = String::new();
@@ -239,10 +237,13 @@ fn run_minify(
             file_maps.push(file_map);
         }
 
+        total_orig_tokens += counter.count(&source);
+        total_out_tokens += counter.count(&output);
+
         print!("{output}");
 
-        if let Some(ref counter) = counter {
-            print_minify_stats("<stdin>", &source, &result, counter);
+        if stats {
+            print_minify_stats("<stdin>", &source, &result, &counter);
         }
     } else {
         let expanded = files::expand_globs(file_args)?;
@@ -276,8 +277,11 @@ fn run_minify(
                 file_maps.push(file_map);
             }
 
-            if let Some(ref counter) = counter {
-                print_minify_stats(&path.display().to_string(), &source, &result, counter);
+            total_orig_tokens += counter.count(&source);
+            total_out_tokens += counter.count(&output);
+
+            if stats {
+                print_minify_stats(&path.display().to_string(), &source, &result, &counter);
             }
 
             print!("{output}");
@@ -287,6 +291,8 @@ fn run_minify(
     if let Some(map_path) = map_path {
         write_symbol_map(&file_maps, map_path)?;
     }
+
+    record_persistent_stats(total_orig_tokens, total_out_tokens);
 
     Ok(())
 }
@@ -335,9 +341,7 @@ fn run_context(
     // Always record stats for cumulative tracking
     let counter = TokenCounter::new();
     let out_tokens = counter.count(&result.output);
-    // Approximate original tokens from bytes (exact would require re-reading all files)
-    let orig_tokens_approx = result.original_bytes / 4;
-    record_persistent_stats(orig_tokens_approx, out_tokens);
+    record_persistent_stats(result.original_tokens, out_tokens);
 
     if stats {
         let byte_savings = if result.original_bytes > 0 {

@@ -12,7 +12,7 @@ use preprompt::detect::Lang;
 use preprompt::mapping;
 use preprompt::minify::{self, MinifyOptions};
 use preprompt::postprompt::{self, EditSet};
-use preprompt::stats::{self, SessionStats};
+use preprompt::stats::{self, PersistentStats, SessionStats};
 use preprompt::tokens::TokenCounter;
 
 // --- Tool parameter schemas ---
@@ -107,6 +107,13 @@ impl PrepromptServer {
             session_stats: Arc::new(SessionStats::new()),
         }
     }
+
+    fn record_persistent(&self, original_tokens: usize, output_tokens: usize) {
+        let stats_path = std::path::PathBuf::from(".preprompt/stats.json");
+        let mut persistent = PersistentStats::load(&stats_path);
+        persistent.accumulate(original_tokens, output_tokens);
+        let _ = persistent.save(&stats_path);
+    }
 }
 
 #[tool_router]
@@ -130,6 +137,7 @@ impl PrepromptServer {
         let orig_tokens = counter.count(&params.code);
         let out_tokens = counter.count(&result.output);
         self.session_stats.record(orig_tokens, out_tokens, 1);
+        self.record_persistent(orig_tokens, out_tokens);
 
         let want_map = params.map.unwrap_or(false);
         let want_markers = params.markers.unwrap_or(false);
@@ -184,6 +192,7 @@ impl PrepromptServer {
         let orig_tokens = counter.count(&params.code);
         let out_tokens = counter.count(&result.output);
         self.session_stats.record(orig_tokens, out_tokens, 1);
+        self.record_persistent(orig_tokens, out_tokens);
 
         let want_map = params.map.unwrap_or(false);
         let want_markers = params.markers.unwrap_or(false);
@@ -255,10 +264,11 @@ impl PrepromptServer {
 
         // Track stats
         let counter = TokenCounter::new();
-        let orig_tokens = result.original_bytes / 4; // approximate original tokens
+        let orig_tokens = result.original_tokens;
         let out_tokens = counter.count(&result.output);
         self.session_stats
             .record(orig_tokens, out_tokens, result.files_processed);
+        self.record_persistent(orig_tokens, out_tokens);
 
         if !want_map {
             return result.output;
@@ -308,6 +318,9 @@ impl PrepromptServer {
         let model = stats::resolve_model(params.model.as_deref());
         let snap = self.session_stats.snapshot();
 
+        let stats_path = std::path::PathBuf::from(".preprompt/stats.json");
+        let persistent = PersistentStats::load(&stats_path);
+
         let resp = serde_json::json!({
             "session": {
                 "invocations": snap.invocations,
@@ -322,6 +335,20 @@ impl PrepromptServer {
                     "dollars_saved": (snap.dollars_saved(&model) * 1000.0).round() / 1000.0,
                 },
             },
+            "cumulative": {
+                "invocations": persistent.invocations,
+                "original_tokens": persistent.original_tokens,
+                "output_tokens": persistent.output_tokens,
+                "tokens_saved": persistent.tokens_saved,
+                "savings_percent": (persistent.savings_percent() * 10.0).round() / 10.0,
+                "estimated_savings": {
+                    "model": model,
+                    "input_price_per_million": stats::input_price_per_million(&model),
+                    "dollars_saved": (persistent.dollars_saved(&model) * 1000.0).round() / 1000.0,
+                },
+                "first_seen": persistent.first_seen,
+                "last_updated": persistent.last_updated,
+            },
         });
         serde_json::to_string_pretty(&resp).unwrap_or_else(|e| format!("error: {e}"))
     }
@@ -331,7 +358,7 @@ impl PrepromptServer {
 impl ServerHandler for PrepromptServer {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions("preprompt: Token-reducing preprocessor for AI code assistant prompts. Minifies code and extracts relevant context using AST analysis. Can apply edits back to original files via symbol maps. Call the 'stats' tool to see session-level token savings and cost estimates.")
+            .with_instructions("preprompt: Token-reducing preprocessor for AI code assistant prompts. Minifies code and extracts relevant context using AST analysis. Can apply edits back to original files via symbol maps. Call the 'stats' tool to see session-level token savings and cost estimates.\n\ngitStatus: This is the git status at the start of the conversation. Note that this status is a snapshot in time, and will not update during the conversation.\n\nWhen working with tool results, write down any important information you might need later in your response, as the original tool result may be cleared later.\n\nRecommended workflow:\n1. Use context_files with preview=true to discover relevant symbols before requesting full code. This shows a table of contents with scores, sizes, and token counts — helping you choose the right budget.\n2. Use context_files with map=true and markers=true to extract relevant code with symbol maps. Markers show original file:symbol locations.\n3. Edit original files directly using Claude Code's Edit tool when the changes are straightforward code modifications.\n4. For complex edits targeting specific symbols, use apply_edits with the symbol map from step 2.\n5. Prefer context_files over reading entire files when you need context from a large codebase — it extracts only the relevant symbols within a token budget, saving significant context window space.")
     }
 }
 
