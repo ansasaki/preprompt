@@ -468,8 +468,14 @@ preprompt ships hook scripts that make the entire minify → edit → apply cycl
 
 #### How it works
 
-1. **Read hook** (PreToolUse): When Claude reads a source file, the hook minifies it, caches the symbol map, and redirects Claude to read the minified version.
-2. **Edit hook** (PostToolUse): After Claude edits a minified file, the hook translates the edit back to the original file coordinates and applies it. Code lines match directly (~90% of cases); compressed comments are translated via the symbol map. The cache is then refreshed so subsequent reads stay consistent. If translation fails, Claude is informed via `additionalContext` and can retry or use the MCP `apply_edits` tool.
+1. **Read hook** (PreToolUse): When Claude reads a source file, the hook temporarily swaps it with minified content on disk. Claude reads the minified version from the original path, preserving file tracking.
+2. **Read restore** (PostToolUse): Immediately after Read completes, the original file is restored from a backup.
+3. **Edit hook** (PreToolUse): When Claude edits, its `old_string` may reference minified content. The hook translates it to original coordinates before the Edit executes. Code lines match directly (~90% of cases); compressed comments are translated via the cached symbol map.
+4. **Write guard** (PreToolUse): Full-file Write operations on minified-read files are blocked — the content would be based on the minified version. Claude is told to use Edit instead.
+
+#### Self-healing backup protocol
+
+The Read hook creates a `.backup` file before swapping. If Claude Code is interrupted mid-swap, the backup persists. Every hook invocation starts by scanning for stale backups and restoring them automatically. This makes the mechanism self-healing across sessions.
 
 #### Installation
 
@@ -478,7 +484,7 @@ preprompt ships hook scripts that make the entire minify → edit → apply cycl
 ```bash
 # From the preprompt repo, copy hooks to your target project
 mkdir -p /path/to/your/project/.claude/hooks
-cp hooks/preprompt-read-hook.sh hooks/preprompt-post-edit-hook.sh /path/to/your/project/.claude/hooks/
+cp hooks/preprompt-common.sh hooks/preprompt-read-hook.sh hooks/preprompt-post-read-hook.sh hooks/preprompt-edit-hook.sh /path/to/your/project/.claude/hooks/
 chmod +x /path/to/your/project/.claude/hooks/preprompt-*.sh
 ```
 
@@ -496,15 +502,33 @@ chmod +x /path/to/your/project/.claude/hooks/preprompt-*.sh
             "command": "/absolute/path/to/your/project/.claude/hooks/preprompt-read-hook.sh"
           }
         ]
-      }
-    ],
-    "PostToolUse": [
+      },
       {
         "matcher": "Edit",
         "hooks": [
           {
             "type": "command",
-            "command": "/absolute/path/to/your/project/.claude/hooks/preprompt-post-edit-hook.sh"
+            "command": "/absolute/path/to/your/project/.claude/hooks/preprompt-edit-hook.sh"
+          }
+        ]
+      },
+      {
+        "matcher": "Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/your/project/.claude/hooks/preprompt-edit-hook.sh"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Read",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/your/project/.claude/hooks/preprompt-post-read-hook.sh"
           }
         ]
       }
@@ -515,7 +539,7 @@ chmod +x /path/to/your/project/.claude/hooks/preprompt-*.sh
 
 #### Cache management
 
-The hooks cache minified files and symbol maps in `.preprompt/cache/` under the project directory. Cache entries are automatically invalidated when the original file is modified (mtime comparison). After each edit, the PostToolUse hook refreshes the cache by re-minifying the updated original.
+The hooks cache minified files and symbol maps in `.preprompt/cache/` under the project directory. Cache entries are automatically invalidated when the original file is modified (mtime comparison).
 
 To clear the cache manually:
 
@@ -527,7 +551,7 @@ Add `.preprompt/` to your `.gitignore`.
 
 #### Translating edits
 
-When Claude's edit includes text from the minified version (e.g., a compressed docstring), the PostToolUse hook uses `preprompt translate-edit` to map it back:
+When Claude's edit includes text from the minified version (e.g., a compressed docstring), the Edit hook uses `preprompt translate-edit` to map it back:
 
 ```bash
 # Translate an old_string from minified to original coordinates
@@ -551,15 +575,13 @@ Output (JSON):
 
 #### Fallback behavior
 
-If the PostToolUse hook cannot translate an `old_string` (e.g., it spans multiple symbols), it informs Claude via `additionalContext` and suggests:
-- Re-reading the original file and retrying the edit
-- Using the preprompt MCP `apply_edits` tool with symbol-level targeting
-
-The edit to the `.min` cache file always succeeds — only the propagation to the original may fail. Claude's view stays consistent either way.
+If the Edit hook cannot translate an `old_string` (e.g., it spans multiple symbols), it blocks the edit and tells Claude to either:
+- Re-read the original file and retry the edit
+- Use the preprompt MCP `apply_edits` tool with symbol-level targeting
 
 #### Requirements
 
-The hook scripts require `jq` and `python3` for JSON processing and string replacement. Install them with your system package manager (e.g., `apt install jq python3`, `brew install jq python3`, `dnf install jq python3`).
+The hook scripts require `jq` for JSON processing. Install it with your system package manager (e.g., `apt install jq`, `brew install jq`, `dnf install jq`).
 
 ## Building from source
 
