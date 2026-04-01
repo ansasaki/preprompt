@@ -317,6 +317,7 @@ pub fn extract_context(
 pub struct MultiContextResult {
     pub output: String,
     pub original_bytes: usize,
+    pub original_tokens: usize,
     pub output_bytes: usize,
     pub symbols_included: usize,
     pub symbols_total: usize,
@@ -345,6 +346,7 @@ pub fn context_from_paths(
     let mut total_output = String::new();
     let mut remaining_token_budget = opts.token_budget;
     let mut total_original = 0usize;
+    let mut total_original_tokens = 0usize;
     let mut total_symbols_included = 0usize;
     let mut total_symbols = 0usize;
     let mut file_maps = Vec::new();
@@ -366,6 +368,7 @@ pub fn context_from_paths(
         let result = extract_context(&source, *lang, query, &per_file_opts)?;
 
         total_original += result.original_bytes;
+        total_original_tokens += counter.count(&source);
         total_symbols_included += result.symbols_included;
         total_symbols += result.symbols_total;
 
@@ -393,6 +396,7 @@ pub fn context_from_paths(
     Ok(MultiContextResult {
         output: total_output,
         original_bytes: total_original,
+        original_tokens: total_original_tokens,
         output_bytes,
         symbols_included: total_symbols_included,
         symbols_total: total_symbols,
