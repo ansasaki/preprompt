@@ -190,6 +190,24 @@ pub fn extract_context(
 ) -> Result<BudgetResult, String> {
     let (symbols, symbols_total) = parse_and_score(source, lang, query)?;
 
+    // If no non-import symbols scored above 0, the query didn't match anything.
+    // Fall back to including all symbols (same as empty query) so the budget
+    // still returns useful content rather than nothing.
+    let has_relevant = symbols
+        .iter()
+        .any(|s| s.kind != SymbolKind::Import && s.score > 0.0);
+    let symbols = if !has_relevant {
+        symbols
+            .into_iter()
+            .map(|mut s| {
+                s.score = 1.0;
+                s
+            })
+            .collect()
+    } else {
+        symbols
+    };
+
     // Separate imports from other symbols (imports are always cheap to include)
     let (imports, mut other): (Vec<Symbol>, Vec<Symbol>) = symbols
         .into_iter()
