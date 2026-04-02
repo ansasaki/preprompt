@@ -462,6 +462,43 @@ The `stats` tool returns session-level token savings and cost estimates:
 }
 ```
 
+### Recommended CLAUDE.md snippet
+
+Add this to your project's `CLAUDE.md` so Claude Code uses preprompt for both exploration and editing. The snippet is assertive but includes graceful fallbacks — if preprompt returns unhelpful results or `apply_edits` fails, Claude falls back to Read + Edit.
+
+````markdown
+## Code exploration and editing with preprompt
+
+This project uses the **preprompt** MCP server to reduce token usage. Use it as your default workflow for both reading and modifying code.
+
+### Default workflow: preprompt context → apply_edits
+
+1. **Explore**: Use `context_files` (preview=true) to discover relevant symbols. Use specific technical terms in the query (e.g. "authentication session validation", not "all files").
+2. **Read**: Use `context_files` with `map=true` and `markers=true` to get minified code and a symbol map. Keep the symbol map for step 3.
+3. **Edit**: Use `apply_edits` with the symbol map from step 2. Edits target symbols by name and support `replace`, `insert_before`, `insert_after`, and `delete` actions. The edits are applied to the original (unminified) files.
+
+Example `apply_edits` call:
+```json
+{
+  "symbol_map": "<the symbol_map from context_files>",
+  "edits": "{\"edits\":[{\"file\":\"src/auth.py\",\"symbol\":\"authenticate_user\",\"action\":\"replace\",\"content\":\"def authenticate_user(...):\\n    ...\\n\"}]}"
+}
+```
+
+### Fallback: Read + Edit
+
+Fall back to reading and editing files directly when:
+- `context_files` didn't return useful results for your query
+- `apply_edits` failed or reported errors
+- You need to make a surgical single-line change where replacing the whole symbol is overkill
+- The file is a configuration file, README, or non-code file that preprompt doesn't handle
+- You already know the exact file and line to change
+
+The preprompt workflow saves the most tokens when exploring unfamiliar code or making changes across multiple symbols. For trivial edits to known locations, Read + Edit is fine.
+````
+
+Paste it into your project's `CLAUDE.md` and adjust as needed.
+
 ### Why not Claude Code hooks?
 
 We explored using Claude Code hooks to transparently intercept file reads and serve minified content. After trying three distinct approaches (path redirect, PostToolUse edit propagation, and in-place file swap), we found that Claude Code's internal file integrity guards make hook-based read interception fundamentally incompatible with subsequent file editing.
